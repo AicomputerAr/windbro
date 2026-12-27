@@ -114,7 +114,7 @@ pushed. The Android app lives in [`mobile/`](mobile).
 
 ## Inspiration
 
-The idea behind this project was inspired by **[WinfBro](https://github.com/rasool-mrr/windbro)**.
+The idea behind this project was inspired by **[WindBro](https://github.com/rasool-mrr/windbro)**.
 
 ## Credits
 
