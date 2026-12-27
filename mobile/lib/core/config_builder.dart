@@ -1,0 +1,105 @@
+/// sing-box config for Android: the same rules as config_builder.py.
+library;
+
+import 'netfix.dart';
+
+const tunV4 = '172.19.0.1';
+const tunV6 = 'fdfe:dcba:9876::1';
+const fakeIpRange = '198.18.0.0/15';
+const probePort = 20808;
+const proxyTag = 'proxy';
+const _alwaysRealDns = ['msftncsi.com', 'msftconnecttest.com'];
+
+typedef ResolvedHost = ({String hostname, String address});
+
+String parentDomain(String host) {
+  final labels = host.split('.').where((l) => l.isNotEmpty).toList();
+  return labels.length > 2 ? labels.sublist(labels.length - 2).join('.') : labels.join('.');
+}
+
+/// [ownPackage] is left outside the VPN, so this app's API calls go direct.
+Map<String, Object> buildConfig(
+    List<ResolvedHost> hosts, String username, String password, String ownPackage,
+    [String mode = 'plain']) {
+  if (hosts.isEmpty) throw ArgumentError('At least one proxy host is required.');
+  final outbounds = <Map<String, Object>>[];
+  final members = <String>[];
+  for (var i = 0; i < hosts.length; i++) {
+    final tag = hosts.length == 1 ? proxyTag : 'ws-${i + 1}';
+    members.add(tag);
+    outbounds.add({
+      'type': 'http',
+      'tag': tag,
+      'server': hosts[i].address,
+      'server_port': 443,
+      'username': username,
+      'password': password,
+      'tls': <String, Object>{'enabled': true, 'server_name': hosts[i].hostname, ...tlsOptions[mode]!},
+      'connect_timeout': '8s',
+    });
+  }
+  if (hosts.length > 1) {
+    outbounds.add({
+      'type': 'urltest',
+      'tag': proxyTag,
+      'outbounds': members,
+      'url': 'https://www.gstatic.com/generate_204',
+      'interval': '1m',
+      'tolerance': 150,
+      'interrupt_exist_connections': true,
+    });
+  }
+  outbounds.add({'type': 'direct', 'tag': 'direct'});
+
+  final realDns = {for (final h in hosts) parentDomain(h.hostname), ..._alwaysRealDns}.toList()
+    ..sort();
+
+  return {
+    'log': {'level': 'info', 'timestamp': true},
+    'dns': {
+      'servers': [
+        {'type': 'https', 'tag': 'dns-remote', 'server': '1.1.1.1', 'detour': proxyTag},
+        {'type': 'fakeip', 'tag': 'dns-fake', 'inet4_range': fakeIpRange},
+      ],
+      'rules': [
+        {'query_type': ['AAAA'], 'action': 'predefined', 'rcode': 'NOERROR'},
+        {'domain_suffix': realDns, 'action': 'route', 'server': 'dns-remote'},
+        {'query_type': ['A'], 'action': 'route', 'server': 'dns-fake', 'rewrite_ttl': 60},
+      ],
+      'final': 'dns-remote',
+      'strategy': 'ipv4_only',
+    },
+    'inbounds': [
+      {
+        'type': 'tun',
+        'tag': 'tun-in',
+        'address': ['$tunV4/30', '$tunV6/126'],
+        'mtu': 9000,
+        'auto_route': true,
+        'strict_route': true,
+        // Not 'system' or 'mixed': this app is excluded from its own VPN, so TCP replies from a
+        // system-stack listener would never get back into the tunnel. gVisor stays in userspace.
+        'stack': 'gvisor',
+        'exclude_package': [ownPackage],
+      },
+      {'type': 'mixed', 'tag': 'probe-in', 'listen': '127.0.0.1', 'listen_port': probePort},
+    ],
+    'outbounds': outbounds,
+    'route': {
+      'rules': [
+        {'action': 'sniff'},
+        {'protocol': 'dns', 'action': 'hijack-dns'},
+        {'port': 53, 'action': 'hijack-dns'},
+        {'inbound': ['probe-in'], 'action': 'route', 'outbound': proxyTag},
+        // Android's automatic Private DNS probes the tunnel on 853; refuse so it uses port 53
+        {'ip_is_private': true, 'port': 853, 'action': 'reject'},
+        {'ip_is_private': true, 'action': 'route', 'outbound': 'direct'},
+        // HTTPS proxies carry TCP only: refuse UDP so nothing leaks
+        {'network': 'udp', 'action': 'reject'},
+      ],
+      'final': proxyTag,
+      'auto_detect_interface': true,
+      'default_domain_resolver': 'dns-remote',
+    },
+  };
+}
