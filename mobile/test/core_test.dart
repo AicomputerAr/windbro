@@ -36,7 +36,7 @@ void main() {
     expect(tun['exclude_package'], ['com.x']);
     expect(tun['stack'], 'gvisor');
     final rules = (c['route'] as Map)['rules'] as List;
-    expect(rules.last, {'network': 'udp', 'action': 'reject'});
+    expect(rules.last, {'network': 'udp', 'action': 'reject', 'no_drop': true});
   });
 
   test('false DNS answers and splitting', () {

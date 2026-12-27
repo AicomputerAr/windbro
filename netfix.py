@@ -56,6 +56,7 @@ def system_lookup(host: str) -> Optional[str]:
 
 
 _cache: dict = {}  # host -> (address, when), so a ping scan doesn't ask again and again
+_doh_blocked = float("-inf")  # when no resolver answered, so they aren't waited for again soon
 
 
 def lookup(host: str) -> Optional[str]:
@@ -70,16 +71,21 @@ def lookup(host: str) -> Optional[str]:
 
 
 def _lookup(host: str) -> Optional[str]:
-    pool = ThreadPoolExecutor(max_workers=len(DOH))
-    try:
-        for done in as_completed([pool.submit(_doh, s, host) for s in DOH]):
-            try:
-                if ip := done.result():
-                    return ip
-            except Exception:  # noqa: BLE001  (blocked or unreachable resolver)
-                pass
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    global _doh_blocked
+    if time.monotonic() - _doh_blocked > 120:
+        failed = 0
+        pool = ThreadPoolExecutor(max_workers=len(DOH))
+        try:
+            for done in as_completed([pool.submit(_doh, s, host) for s in DOH]):
+                try:
+                    if ip := done.result():
+                        return ip
+                except Exception:  # noqa: BLE001  (blocked or unreachable resolver)
+                    failed += 1
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if failed == len(DOH):
+            _doh_blocked = time.monotonic()
     ip = system_lookup(host)
     return ip if ip and usable(ip) else None
 

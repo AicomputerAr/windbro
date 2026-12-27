@@ -65,22 +65,31 @@ Future<String?> _askDoh(String server, String host) async {
 }
 
 final _cache = <String, (String, DateTime)>{};
+DateTime? _dohBlocked; // no resolver answered at this time, so don't wait for them again soon
 
 /// Encrypted DNS first; the system resolver only if none answers.
 Future<String?> lookup(String host) async {
   final known = _cache[host];
   if (known != null && DateTime.now().difference(known.$2).inMinutes < 10) return known.$1;
 
-  final first = Completer<String?>();
-  var left = _doh.length;
-  void answer(String? ip) {
-    if (!first.isCompleted && (ip != null || --left == 0)) first.complete(ip);
-  }
+  String? ip;
+  final blocked = _dohBlocked;
+  if (blocked == null || DateTime.now().difference(blocked).inMinutes >= 2) {
+    final first = Completer<String?>();
+    var left = _doh.length, failed = 0;
+    void answer(String? found) {
+      if (!first.isCompleted && (found != null || --left == 0)) first.complete(found);
+    }
 
-  for (final server in _doh) {
-    _askDoh(server, host).then(answer, onError: (_) => answer(null));
+    for (final server in _doh) {
+      _askDoh(server, host).then(answer, onError: (_) {
+        if (++failed == _doh.length) _dohBlocked = DateTime.now();
+        answer(null);
+      });
+    }
+    ip = await first.future;
+    if (ip != null) _dohBlocked = null;
   }
-  var ip = await first.future;
   if (ip == null) {
     netLog?.call('encrypted DNS did not answer for $host');
     try {

@@ -31,18 +31,12 @@ class Engine {
       .watchConnectionStatus()
       .map((s) => s == SingBoxConnectionStatus.connected);
 
-  /// The engine's own log, one line per entry.
-  Stream<String> get logs => _box.watchLogs().expand<String>(
-      (dynamic e) => e is Iterable ? [for (final x in e) _line(x)] : [_line(e)]);
-
-  static String _line(dynamic entry) {
-    // the plugin doesn't document the entry's fields beyond `level`
-    try {
-      return '${entry.level}  ${entry.message}';
-    } catch (_) {
-      return '$entry';
-    }
-  }
+  /// The engine's warnings and errors. The plugin also delivers every debug and trace line,
+  /// whatever the config says; handling those slows the whole phone down.
+  Stream<String> get logs => _box
+      .watchLogs()
+      .where((e) => e.level.isAtLeast(SingBoxLogLevel.warn))
+      .map((e) => '${e.level.name}  ${e.plainMessage}');
 
   /// (download B/s, upload B/s, total bytes this connection)
   Stream<(num, num, num)> get traffic => _box.watchConnectionStats().map((s) {

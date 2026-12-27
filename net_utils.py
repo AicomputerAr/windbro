@@ -81,12 +81,12 @@ async def _handshake_ms(host: str, port: int = 443, samples: int = 2) -> Optiona
         sock.setblocking(False)
         try:
             t0 = time.perf_counter()
-            await asyncio.wait_for(loop.sock_connect(sock, (ip, port)), 2.0)
+            await asyncio.wait_for(loop.sock_connect(sock, (ip, port)), 5.0)
             if time.perf_counter() - t0 < 0.003:
                 intercepted.append((ip, sock.getsockname()[0]))
             t0 = time.perf_counter()
             _r, writer = await asyncio.wait_for(
-                asyncio.open_connection(sock=sock, ssl=_TLS, server_hostname=host), 4.0)
+                asyncio.open_connection(sock=sock, ssl=_TLS, server_hostname=host), 6.0)
         except (OSError, asyncio.TimeoutError):  # includes TLS errors
             sock.close()
             break
@@ -100,5 +100,9 @@ async def best_latency_async(hostnames: list) -> Optional[int]:
     vals = await asyncio.gather(*(_handshake_ms(h) for h in hostnames[:2]))
     best = min((v for v in vals if v is not None), default=None)
     if best is None and hostnames:  # the server name may be filtered here
-        best = await asyncio.to_thread(netfix.handshake, hostnames[0], "both", 4.0)
+        best = await asyncio.to_thread(netfix.handshake, hostnames[0], "both", 6.0)
+    if best is None and hostnames:  # still nothing: show the plain round trip rather than a blank
+        best = await asyncio.to_thread(tcp_latency, hostnames[0], 443, 5.0)
+        if best is not None and best < 5:  # answered by this computer's own tunnel adapter
+            best = None
     return best

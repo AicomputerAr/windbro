@@ -25,38 +25,20 @@ Future<List<ResolvedHost>> resolveHosts(List<String> names) async {
   return out;
 }
 
-Future<int?> _splitLatency(String host) async {
-  final port = await fragmentPort('both');
-  final client = HttpClient()..findProxy = (_) => 'PROXY 127.0.0.1:$port';
-  try {
-    final watch = Stopwatch()..start();
-    final req = await client.getUrl(Uri.parse('https://$host/')).timeout(const Duration(seconds: 5));
-    await (await req.close().timeout(const Duration(seconds: 5))).drain<void>();
-    return watch.elapsedMilliseconds;
-  } catch (_) {
-    return null;
-  } finally {
-    client.close(force: true);
-  }
-}
-
-/// TLS-handshake time in ms to the best of the first two hosts.
+/// TCP-connect time in ms to the best of the first two hosts. It doesn't depend on the server
+/// name, so filtering can't blank it, and this app is outside the VPN, so it is a real round trip.
 Future<int?> latency(List<String> hostnames) async {
   Future<int?> one(String host) async {
     final ip = await _resolve(host);
     if (ip == null) return null;
-    Socket? raw;
     try {
-      raw = await Socket.connect(ip, 443, timeout: const Duration(seconds: 2));
       final watch = Stopwatch()..start();
-      final secure =
-          await SecureSocket.secure(raw, host: host).timeout(const Duration(seconds: 4));
+      final socket = await Socket.connect(ip, 443, timeout: const Duration(seconds: 5));
       final ms = watch.elapsedMilliseconds;
-      secure.destroy();
+      socket.destroy();
       return ms < 1 ? 1 : ms;
     } catch (_) {
-      raw?.destroy();
-      return _splitLatency(host); // the server name may be filtered here
+      return null;
     }
   }
 

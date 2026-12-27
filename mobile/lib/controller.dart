@@ -432,7 +432,8 @@ class AppController extends ChangeNotifier {
       await publicIp();
       _failedProbes = 0;
     } catch (_) {
-      if (++_failedProbes < 2 || !await hasInternet()) return;
+      // three misses: a weak mobile network drops one or two without the server being at fault
+      if (++_failedProbes < 3 || !await hasInternet()) return;
       _failedProbes = 0;
       if (link != Link.connected || _busy > 0 || switching) return;
       if ((usable[server.country]?.length ?? 0) < 2) return;

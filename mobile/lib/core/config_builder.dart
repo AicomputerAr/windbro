@@ -7,6 +7,8 @@ const tunV4 = '172.19.0.1';
 const tunV6 = 'fdfe:dcba:9876::1';
 const fakeIpRange = '198.18.0.0/15';
 const probePort = 20808;
+/// Where Iran's filtering DNS sends blocked names. Refused, so apps look the name up again.
+const poisonRanges = ['10.10.34.0/24', '2001:4188:2:600:10:10:34:0/120'];
 const proxyTag = 'proxy';
 const _alwaysRealDns = ['msftncsi.com', 'msftconnecttest.com'];
 
@@ -44,9 +46,10 @@ Map<String, Object> buildConfig(
       'tag': proxyTag,
       'outbounds': members,
       'url': 'https://www.gstatic.com/generate_204',
-      'interval': '1m',
-      'tolerance': 150,
-      'interrupt_exist_connections': true,
+      'interval': '3m',
+      // on a mobile network, switching hosts often does more harm than a slower one
+      'tolerance': 500,
+      'interrupt_exist_connections': false,
     });
   }
   outbounds.add({'type': 'direct', 'tag': 'direct'});
@@ -93,13 +96,19 @@ Map<String, Object> buildConfig(
         {'inbound': ['probe-in'], 'action': 'route', 'outbound': proxyTag},
         // Android's automatic Private DNS probes the tunnel on 853; refuse so it uses port 53
         {'ip_is_private': true, 'port': 853, 'action': 'reject'},
+        {'ip_cidr': poisonRanges, 'action': 'reject'},
         {'ip_is_private': true, 'action': 'route', 'outbound': 'direct'},
         // HTTPS proxies carry TCP only: refuse UDP so nothing leaks
-        {'network': 'udp', 'action': 'reject'},
+        // no_drop: otherwise after 50 refusals sing-box drops silently and QUIC apps stall
+        {'network': 'udp', 'action': 'reject', 'no_drop': true},
       ],
       'final': proxyTag,
       'auto_detect_interface': true,
       'default_domain_resolver': 'dns-remote',
+    },
+    // apps keep fake addresses across reconnects, so the engine has to remember them
+    'experimental': {
+      'cache_file': {'enabled': true, 'path': 'cache.db', 'store_fakeip': true},
     },
   };
 }

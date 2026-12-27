@@ -180,7 +180,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(len(tun["address"]), 2)  # v4 + v6 captured
         self.assertTrue(tun["strict_route"])
         rules = c["route"]["rules"]
-        self.assertEqual(rules[-1], {"network": "udp", "action": "reject"})
+        self.assertEqual(rules[-1], {"network": "udp", "action": "reject", "no_drop": True})
         self.assertIn({"ip_is_private": True, "action": "route", "outbound": "direct"}, rules)
         self.assertEqual(c["route"]["final"], "proxy")
         # nothing but the app's own process and private nets may go direct

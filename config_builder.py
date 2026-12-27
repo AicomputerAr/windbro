@@ -12,6 +12,8 @@ TUN_V4 = "172.19.0.1"
 TUN_V6 = "fdfe:dcba:9876::1"
 FAKE_IP_RANGE = "198.18.0.0/15"
 PROBE_PORT = 20808
+# where Iran's filtering DNS sends blocked names; refused so programs look the name up again
+POISON_RANGES = ("10.10.34.0/24", "2001:4188:2:600:10:10:34:0/120")
 PROXY_TAG = "proxy"
 # Windows' connectivity check needs real DNS answers.
 ALWAYS_REAL_DNS = ("msftncsi.com", "msftconnecttest.com")
@@ -48,8 +50,9 @@ def build_config(hosts: list, username: str, password: str, log_path: str,
         # failover between the data center's hosts; nothing here ever falls back to "direct"
         outbounds.append({
             "type": "urltest", "tag": PROXY_TAG, "outbounds": members,
-            "url": "https://www.gstatic.com/generate_204", "interval": "1m",
-            "tolerance": 150, "interrupt_exist_connections": True,
+            "url": "https://www.gstatic.com/generate_204", "interval": "3m",
+            # on a mobile network, switching hosts often does more harm than a slower one
+            "tolerance": 500, "interrupt_exist_connections": False,
         })
     outbounds.append({"type": "direct", "tag": "direct"})
 
@@ -67,9 +70,11 @@ def build_config(hosts: list, username: str, password: str, log_path: str,
         {"inbound": ["probe-in"], "action": "route", "outbound": PROXY_TAG},
         # this app's own API calls go direct (as in the extension's PAC)
         {"process_name": list(app_process_names), "action": "route", "outbound": "direct"},
+        {"ip_cidr": list(POISON_RANGES), "action": "reject"},
         {"ip_is_private": True, "action": "route", "outbound": "direct"},
         # HTTPS proxies carry TCP only: refuse UDP so nothing leaks (QUIC falls back to TCP)
-        {"network": "udp", "action": "reject"},
+        # no_drop: otherwise after 50 refusals sing-box drops silently and QUIC apps stall
+        {"network": "udp", "action": "reject", "no_drop": True},
     ]
 
     config = {
