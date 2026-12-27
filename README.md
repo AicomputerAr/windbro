@@ -119,7 +119,7 @@ The idea behind this project was inspired by **[PROJECT NAME](https://github.com
 ## Credits
 
 - [acylicide/access](https://github.com/acylicide/access): design and ported logic (GPL-3.0-or-later)
-- ARM (Account Record Manager) by Rasool: account list and app tools (MIT)
+- [ARM](https://github.com/rasool-mrr/ARM): account list and Windscribe app tools (MIT, (c) 2026 Rasool; see third_party/arm/LICENSE)
 - [sing-box](https://github.com/SagerNet/sing-box) and [Flet](https://github.com/flet-dev/flet)
 
 Full list in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
