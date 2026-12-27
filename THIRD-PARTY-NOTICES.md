@@ -6,4 +6,4 @@
 - [psutil](https://github.com/giampaolo/psutil): system statistics (BSD-3-Clause)
 - [pystray](https://github.com/moses-palmer/pystray): tray icon (LGPL-3.0)
 - [Pillow](https://github.com/python-pillow/Pillow): image handling (MIT-CMU)
-- ARM (Account Record Manager): account list and Windscribe app tools (MIT, (c) 2026 Rasool; see third_party/arm/LICENSE)
+- [ARM](https://github.com/rasool-mrr/ARM): account list and Windscribe app tools (MIT, (c) 2026 Rasool; see third_party/arm/LICENSE)
