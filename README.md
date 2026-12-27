@@ -25,8 +25,6 @@
 |:---:|:---:|:---:|:---:|
 | <img src="docs/screenshots/home.png" width="200"> | <img src="docs/screenshots/servers.png" width="200"> | <img src="docs/screenshots/accounts.png" width="200"> | <img src="docs/screenshots/settings.png" width="200"> |
 
-<sub>Desktop app with demo data.</sub>
-
 </div>
 
 ## Features
