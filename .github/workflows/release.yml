@@ -151,11 +151,36 @@ jobs:
       - name: Checksums
         run: cd files && sha256sum WindBro-* > SHA256SUMS.txt
 
+      
       - name: Publish
+        shell: bash
         run: |
-          # the release may already exist if the tag was created from the Releases page
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" files/* --clobber --repo "$GITHUB_REPOSITORY"
+          TAG="$GITHUB_REF_NAME"
+
+          if [[ "$TAG" == *-beta.* || "$TAG" == *-beta ]]; then
+            echo "Publishing $TAG as a public beta release"
+
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              gh release upload "$TAG" files/* --clobber --repo "$GITHUB_REPOSITORY"
+              gh release edit "$TAG" --prerelease --latest=false --repo "$GITHUB_REPOSITORY"
+            else
+              gh release create "$TAG" files/* \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "WindBro $TAG (Beta)" \
+                --generate-notes \
+                --prerelease \
+                --latest=false
+            fi
           else
-            gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "WindBro $GITHUB_REF_NAME" --generate-notes
+            echo "Publishing $TAG as a stable release"
+
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              gh release upload "$TAG" files/* --clobber --repo "$GITHUB_REPOSITORY"
+              gh release edit "$TAG" --prerelease=false --repo "$GITHUB_REPOSITORY"
+            else
+              gh release create "$TAG" files/* \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "WindBro $TAG" \
+                --generate-notes
+            fi
           fi
