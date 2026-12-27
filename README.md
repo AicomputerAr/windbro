@@ -6,10 +6,10 @@
 
 **A lightweight Windscribe HTTPS-proxy client for Windows, macOS, Linux and Android,<br>built for restrictive and filtered networks.**
 
-[![Release](https://img.shields.io/github/v/release/USERNAME/REPOSITORY?style=flat-square)](https://github.com/USERNAME/REPOSITORY/releases/latest)
-[![Build](https://img.shields.io/github/actions/workflow/status/USERNAME/REPOSITORY/release.yml?style=flat-square)](https://github.com/USERNAME/REPOSITORY/actions)
-[![Downloads](https://img.shields.io/github/downloads/USERNAME/REPOSITORY/total?style=flat-square)](https://github.com/USERNAME/REPOSITORY/releases)
-[![License](https://img.shields.io/github/license/USERNAME/REPOSITORY?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/AicomputerAr/windbro?style=flat-square)](https://github.com/AicomputerAr/windbro/releases/latest)
+[![Build](https://img.shields.io/github/actions/workflow/status/AicomputerAr/windbro/release.yml?style=flat-square)](https://github.com/AicomputerAr/windbro/actions)
+[![Downloads](https://img.shields.io/github/downloads/AicomputerAr/windbro/total?style=flat-square)](https://github.com/AicomputerAr/windbro/releases)
+[![License](https://img.shields.io/github/license/AicomputerAr/windbro?style=flat-square)](LICENSE)
 
 [Download](#download) · [Features](#features) · [Restrictive networks](#restrictive-networks) · [Build](#build-from-source) · [Credits](#credits)
 
@@ -41,7 +41,7 @@
 
 ## Download
 
-Get the file for your system from the [latest release](https://github.com/USERNAME/REPOSITORY/releases/latest).
+Get the file for your system from the [latest release](https://github.com/AicomputerAr/windbro/releases/latest).
 
 | System | File | First launch |
 |---|---|---|
@@ -86,7 +86,7 @@ replace themselves and restart; Android shows its standard install confirmation.
 ## Build from source
 
 ```bash
-git clone https://github.com/USERNAME/REPOSITORY.git
+git clone https://github.com/AicomputerAr/windbro.git
 cd REPOSITORY
 pip install -r requirements.txt
 python fetch_engine.py     # downloads sing-box and verifies it
@@ -114,7 +114,7 @@ pushed. The Android app lives in [`mobile/`](mobile).
 
 ## Inspiration
 
-The idea behind this project was inspired by **[PROJECT NAME](https://github.com/AUTHOR/PROJECT)**.
+The idea behind this project was inspired by **[PROJECT NAME](https://github.com/rasool-mrr/windbro)**.
 
 ## Credits
 
