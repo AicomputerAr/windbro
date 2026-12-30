@@ -5,6 +5,7 @@ computer's traffic, so there is no engine process and no local listener while it
 """
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import subprocess
@@ -58,15 +59,60 @@ def create(host: str) -> None:
         raise OSError("Windows could not create the IKEv2 connection: " + _last_lines(done))
 
 
+class _DialParams(ctypes.Structure):
+    """RASDIALPARAMSW from ras.h, which packs to 4 bytes. Text is UTF-16."""
+    _pack_ = 4
+    _fields_ = [("dwSize", ctypes.c_uint32), ("szEntryName", ctypes.c_uint16 * 257),
+                ("szPhoneNumber", ctypes.c_uint16 * 129), ("szCallbackNumber", ctypes.c_uint16 * 129),
+                ("szUserName", ctypes.c_uint16 * 257), ("szPassword", ctypes.c_uint16 * 257),
+                ("szDomain", ctypes.c_uint16 * 16), ("dwSubEntry", ctypes.c_uint32),
+                ("dwCallbackId", ctypes.c_size_t), ("dwIfIndex", ctypes.c_uint32)]
+
+
+def _wide(text: str, size: int):
+    raw = text.encode("utf-16-le")
+    if len(raw) // 2 >= size:
+        raise OSError("The IKEv2 login is too long for Windows.")
+    return (ctypes.c_uint16 * size).from_buffer_copy(raw.ljust(size * 2, b"\0"))
+
+
+def dial(name: str, username: str, password: str) -> tuple:
+    """RasDial with the login handed over directly: (error code, message). 0 = connected.
+
+    The rasdial command can't pass a login to an EAP connection (error 703)."""
+    ras = ctypes.WinDLL("rasapi32")
+    ras.RasDialW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32,
+                             ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    ras.RasHangUpW.argtypes = [ctypes.c_void_p]
+    ras.RasGetErrorStringW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_uint32]
+    params = _DialParams()
+    params.szEntryName = _wide(name, 257)
+    params.szUserName = _wide(username, 257)
+    params.szPassword = _wide(password, 257)
+    full = ctypes.sizeof(params)
+    for size in (full, full - 4):  # without dwIfIndex, should Windows reject the newer layout (632)
+        params.dwSize = size
+        handle = ctypes.c_void_p()
+        code = ras.RasDialW(None, None, ctypes.byref(params), 0, None, ctypes.byref(handle))
+        if code and handle:
+            ras.RasHangUpW(handle)  # a failed dial still has to be closed
+        if code != 632:
+            break
+    message = ctypes.create_unicode_buffer(256)
+    if code:
+        ras.RasGetErrorStringW(code, message, 256)
+    return code, message.value
+
+
 def connect(tunnel: IkeTunnel) -> None:
     if not WINDOWS:
         raise OSError("IKEv2 is available on Windows and Android only.")
     disconnect()
     create(tunnel.host)
-    done = _run(["rasdial", NAME, tunnel.username, tunnel.password], 45)
-    if done.returncode != 0:
+    code, message = dial(NAME, tunnel.username, tunnel.password)
+    if code:
         disconnect()
-        raise OSError(f"IKEv2 failed (Windows error {done.returncode}): {_last_lines(done)}")
+        raise OSError(f"IKEv2 failed (Windows error {code}): {message}")
     net_utils.system_route = True  # our own checks now go through the VPN like everything else
 
 

@@ -39,7 +39,7 @@ class ProtocolMixin:
             return ConnectTarget(label, dc.tunnel_hostnames, creds)
         provider = self.provider(sess, creds)
         return ConnectTarget(label, dc.tunnel_hostnames, creds, protocol,
-                             lambda node: provider.tunnel(protocol, dc, node))
+                             lambda node: provider.tunnel(protocol, dc, node, self.settings["port"]))
 
     def protocol_label(self) -> str:
         return protocols.LABELS.get(self.settings["protocol"], "Chosen at the first connection")
@@ -48,7 +48,15 @@ class ProtocolMixin:
         """The four servers with the lowest ping (or the first four if none replied)."""
         every = [(f"{country}, {d.display_name}", d) for country, dcs in self.usable.items() for d in dcs]
         every.sort(key=lambda item: self.pings.get(item[1].id) or float("inf"))
-        return every[:benchmark.SERVERS]
+        first = every[:benchmark.SERVERS]
+        # a second group from other countries, used only if the first gets nothing through
+        seen = {name.split(",")[0] for name, _ in first}
+        spare: list = []
+        for name, dc in every[benchmark.SERVERS:]:
+            if name.split(",")[0] not in seen:
+                seen.add(name.split(",")[0])
+                spare.append((name, dc))
+        return first + spare[:benchmark.SERVERS]
 
     async def retest_clicked(self, _e=None) -> None:
         if self.state in ("connecting", "connected", "reconnecting"):
@@ -113,7 +121,8 @@ class ProtocolMixin:
             results = job.result()
             text = benchmark.report(results)
             (LOG_DIR / "protocol-test.txt").write_text(text, encoding="utf-8")
-            chosen = benchmark.best_of(results)
+            winner = benchmark.best(results)
+            chosen = winner.protocol
         except benchmark.Cancelled:
             return False
         except benchmark.NothingWorks as e:
@@ -130,6 +139,7 @@ class ProtocolMixin:
             return False
 
         self.settings.put("protocol", chosen)
+        self.settings.put("port", winner.port)
         self.protocol_text.value = self.protocol_label()
         self.toast(f"Best protocol for this network: {protocols.LABELS[chosen]}")
         self.page.update()

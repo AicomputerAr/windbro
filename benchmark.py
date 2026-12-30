@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import socket
 import subprocess
 import tempfile
@@ -56,6 +57,8 @@ class Sample:
 class Result:
     protocol: str
     samples: list = field(default_factory=list)
+    port: int = 0              # 0 = the usual one
+    notes: list = field(default_factory=list)  # for the report: other ports, engine messages
 
     @property
     def working(self) -> int:
@@ -72,11 +75,15 @@ class Result:
         return median(values) if values else float("inf")
 
 
-def best_of(results: list) -> str:
+def best(results: list) -> Result:
     usable = [r for r in results if r.working]
     if not usable:
         raise NothingWorks("No protocol got through on this network.")
-    return max(usable, key=lambda r: (r.speed, -r.ping)).protocol
+    return max(usable, key=lambda r: (r.speed, -r.ping))
+
+
+def best_of(results: list) -> str:
+    return best(results).protocol
 
 
 def report(results: list) -> str:
@@ -84,9 +91,10 @@ def report(results: list) -> str:
     for r in results:
         ping = f"{r.ping:.0f} ms" if r.working else "-"
         lines.append(f"\n{LABELS[r.protocol]}: {r.working}/{len(r.samples)} servers, "
-                     f"{r.speed / 1024:.0f} KB/s, {ping}")
+                     f"{r.speed / 1024:.0f} KB/s, {ping}" + (f", port {r.port}" if r.port else ""))
         lines += [f"  {s.server}: " + (f"{s.speed / 1024:.0f} KB/s, {s.ping} ms" if s.speed else s.error)
                   for s in r.samples]
+        lines += [f"  {note}" for note in r.notes]
     return "\n".join(lines)
 
 
@@ -143,7 +151,23 @@ def _why(e: Exception) -> str:
     return f"{type(e).__name__}: {getattr(e, 'reason', e)}"[:160]
 
 
-def _round(engine: str, protocol: str, provider, servers: list, cancelled, tick) -> Result:
+def _engine_lines(log_path: Path) -> list:
+    """What the engine itself said about the tunnels: the only place the real reason shows."""
+    try:
+        text = log_path.read_text(errors="ignore")
+    except OSError:
+        return []
+    found: dict = {}
+    for line in text.splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+        if re.search(r"openvpn|wireguard|peer|handshake|tls|auth", line, re.I) \
+                and not re.search(r"open connection to|inbound", line):
+            short = re.sub(r"^.*?(DEBUG|INFO|WARN|ERROR|FATAL)\s*(\[[^\]]*\]\s*)?", r"\1 ", line)[:200]
+            found[re.sub(r"\d+", "#", short)] = short  # one of each kind
+    return [f"engine: {x}" for x in list(found.values())[-6:]]
+
+
+def _round(engine: str, protocol: str, provider, servers: list, cancelled, tick, ports_to_use=None) -> Result:
     """One protocol on all the servers, in one engine."""
     result = Result(protocol, [Sample(name) for name, _dc in servers])
     tunnels = {}
@@ -151,7 +175,8 @@ def _round(engine: str, protocol: str, provider, servers: list, cancelled, tick)
         if cancelled():
             raise Cancelled
         try:
-            tunnels[i] = provider.tunnel(protocol, dc)
+            tunnels[i] = provider.tunnel(protocol, dc, port=ports_to_use[i]) if ports_to_use \
+                else provider.tunnel(protocol, dc)
         except Exception as e:  # noqa: BLE001
             result.samples[i].error = _why(e)
     proc = None
@@ -162,6 +187,7 @@ def _round(engine: str, protocol: str, provider, servers: list, cancelled, tick)
         with tempfile.TemporaryDirectory() as tmp:
             path, log_path = Path(tmp) / "test.json", Path(tmp) / "test.log"
             config = build_test_config([(tunnels[i], ports[i]) for i in tunnels], str(log_path))
+            config["log"]["level"] = "debug"
             write_private(path, json.dumps(config).encode())
             proc = subprocess.Popen([engine, "run", "-c", str(path)], stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
@@ -203,6 +229,8 @@ def _round(engine: str, protocol: str, provider, servers: list, cancelled, tick)
                         result.samples[i].speed, result.samples[i].ping = page_speed(ports[i]), ping
                     except Exception as e:  # noqa: BLE001
                         result.samples[i].error = "download failed: " + _why(e)
+                if not result.working:
+                    result.notes = _engine_lines(log_path)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -232,6 +260,9 @@ def _round_ike(protocol: str, provider, servers: list, cancelled, tick) -> Resul
             raise Cancelled
         tick(f"{LABELS[protocol]} · {name}")
         sample = result.samples[i]
+        if i >= 2 and not result.working:  # each attempt takes long: two silent servers are enough
+            sample.error = "skipped: IKEv2 failed on the first two servers"
+            continue
         try:
             ikev2.connect(provider.tunnel(protocol, dc))
             ping = first_reply(None, cancelled)
@@ -245,20 +276,45 @@ def _round_ike(protocol: str, provider, servers: list, cancelled, tick) -> Resul
     return result
 
 
+def _other_ports(engine: str, result: Result, provider, servers: list, cancelled, tick) -> Result:
+    """443 carried nothing: a different port on each server, then the one that answered on all."""
+    ports = provider.alternatives(result.protocol)[:len(servers)]
+    if not ports:
+        return result
+    spread = [ports[i % len(ports)] for i in range(len(servers))]
+    tick(f"{LABELS[result.protocol]}: trying other ports")
+    scout = _round(engine, result.protocol, provider, servers, cancelled, tick, spread)
+    answered = [(s.speed, spread[i]) for i, s in enumerate(scout.samples) if s.speed > 0]
+    if not answered:
+        result.notes.append("also tried ports " + ", ".join(map(str, ports)) + ": nothing got through")
+        return result
+    port = max(answered)[1]
+    full = _round(engine, result.protocol, provider, servers, cancelled, tick, [port] * len(servers))
+    full.port = port
+    return full
+
+
 def run(engine: str, provider, servers: list, progress: Callable[[float, str], None],
         cancelled: Callable[[], bool], protocols: tuple = AVAILABLE) -> list:
-    """servers: [(name, datacenter)]. progress gets (0..1, text). Blocking."""
-    servers = servers[:SERVERS]
-    results = []
-    for n, protocol in enumerate(protocols):
-        def tick(text, n=n):
-            progress(n / len(protocols), text)
-        tick(f"{LABELS[protocol]}: connecting")
-        if protocol == "ikev2":
-            result = _round_ike(protocol, provider, servers, cancelled, tick)
-        else:
-            result = _round(engine, protocol, provider, servers, cancelled, tick)
-        log.info("%s: %d/%d, %.0f KB/s", protocol, result.working, len(result.samples), result.speed / 1024)
-        results.append(result)
+    """servers: [(name, datacenter)], best first. progress gets (0..1, text). Blocking.
+
+    The first four are tested; if nothing at all gets through, the next four are tried."""
+    results: list = []
+    for start in range(0, len(servers), SERVERS):
+        group = servers[start:start + SERVERS]
+        for n, protocol in enumerate(protocols):
+            def tick(text, n=n, again=start > 0):
+                progress(n / len(protocols), ("Other locations · " if again else "") + text)
+            tick(f"{LABELS[protocol]}: connecting")
+            if protocol == "ikev2":
+                result = _round_ike(protocol, provider, group, cancelled, tick)
+            else:
+                result = _round(engine, protocol, provider, group, cancelled, tick)
+                if not result.working:
+                    result = _other_ports(engine, result, provider, group, cancelled, tick)
+            log.info("%s: %d/%d, %.0f KB/s", protocol, result.working, len(result.samples), result.speed / 1024)
+            results.append(result)
+        if any(r.working for r in results) or start:  # at most two groups
+            break
     progress(1.0, "Done")
     return results

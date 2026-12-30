@@ -416,7 +416,14 @@ class AppController extends ChangeNotifier {
       for (final e in usable.entries)
         for (final d in e.value) ('${e.key}, ${d.displayName}', d)
     ]..sort((a, b) => (pings[a.$2.id] ?? 1 << 30).compareTo(pings[b.$2.id] ?? 1 << 30));
-    return all.take(testServers).toList();
+    final first = all.take(testServers).toList();
+    // a second group from other countries, used only if the first gets nothing through
+    final seen = {for (final (name, _) in first) name.split(',').first};
+    final spare = [
+      for (final s in all.skip(testServers))
+        if (seen.add(s.$1.split(',').first)) s
+    ];
+    return [...first, ...spare.take(testServers)];
   }
 
   void cancelTest() {
@@ -460,7 +467,9 @@ class AppController extends ChangeNotifier {
           progress: progress,
           cancelled: cancelled);
       report(results).forEach(_log); // readable on the Connection log screen
-      store.protocol = bestOf(results);
+      final winner = best(results);
+      store.protocol = winner.protocol;
+      store.port = winner.port;
       await store.save();
       _say('Best protocol for this network: ${protocolLabels[store.protocol]}');
       return true;
@@ -605,7 +614,7 @@ class AppController extends ChangeNotifier {
     Object? last;
     for (var node = 0; node < 2; node++) {
       try {
-        final tunnel = await provider.tunnel(store.protocol, server.dc, node);
+        final tunnel = await provider.tunnel(store.protocol, server.dc, node, store.port);
         if (mine != _attempt) {
           tunnel.close();
           return null;

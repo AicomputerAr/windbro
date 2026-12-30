@@ -21,7 +21,6 @@ jobs:
         include:
           - { os: windows-latest, name: windows-x64 }
           - { os: ubuntu-24.04, name: linux-x64 }
-          - { os: macos-15, name: macos-arm64 }
           - { os: macos-15-intel, name: macos-x64 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -117,6 +116,33 @@ jobs:
 
       - run: flutter pub get
 
+      # the plugin's ready-made engine has no OpenVPN, so it is built here (slow only the first time)
+      - name: Engine version
+        run: |
+          plugin=$(python3 -c "import json,urllib.parse as u; print(next(u.unquote(u.urlparse(p['rootUri']).path) for p in json.load(open('.dart_tool/package_config.json'))['packages'] if p['name']=='sing_box'))")
+          echo "CORE_VERSION=$(sed -n 's/^version=//p' "$plugin/android/libbox.properties" | tr -d '\r')" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        id: core
+        with:
+          path: mobile/core
+          key: libbox-${{ env.CORE_VERSION }}-${{ hashFiles('mobile/tool/build_core.sh') }}
+
+      - if: steps.core.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Build the engine with OpenVPN
+        if: steps.core.outputs.cache-hit != 'true'
+        run: |
+          echo y | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" > /dev/null
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" bash tool/build_core.sh "$CORE_VERSION" core/libbox.aar
+
+      - name: Use that engine
+        run: echo "SING_BOX_LIBBOX_AAR=$PWD/core/libbox.aar" >> "$GITHUB_ENV"
+
       - run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - run: flutter test test/core_test.dart
@@ -151,36 +177,11 @@ jobs:
       - name: Checksums
         run: cd files && sha256sum WindBro-* > SHA256SUMS.txt
 
-      
       - name: Publish
-        shell: bash
         run: |
-          TAG="$GITHUB_REF_NAME"
-
-          if [[ "$TAG" == *-beta.* || "$TAG" == *-beta ]]; then
-            echo "Publishing $TAG as a public beta release"
-
-            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-              gh release upload "$TAG" files/* --clobber --repo "$GITHUB_REPOSITORY"
-              gh release edit "$TAG" --prerelease --latest=false --repo "$GITHUB_REPOSITORY"
-            else
-              gh release create "$TAG" files/* \
-                --repo "$GITHUB_REPOSITORY" \
-                --title "WindBro $TAG (Beta)" \
-                --generate-notes \
-                --prerelease \
-                --latest=false
-            fi
+          # the release may already exist if the tag was created from the Releases page
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" files/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            echo "Publishing $TAG as a stable release"
-
-            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-              gh release upload "$TAG" files/* --clobber --repo "$GITHUB_REPOSITORY"
-              gh release edit "$TAG" --prerelease=false --repo "$GITHUB_REPOSITORY"
-            else
-              gh release create "$TAG" files/* \
-                --repo "$GITHUB_REPOSITORY" \
-                --title "WindBro $TAG" \
-                --generate-notes
-            fi
+            gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "WindBro $GITHUB_REF_NAME" --generate-notes
           fi

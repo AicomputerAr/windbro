@@ -38,6 +38,8 @@ class Result {
   Result(this.protocol, this.samples);
   final String protocol;
   final List<Sample> samples;
+  int port = 0; // 0 = the usual one
+  final notes = <String>[];
 
   int get working => samples.where((s) => s.speed > 0).length;
 
@@ -51,22 +53,25 @@ class Result {
   }
 }
 
-String bestOf(List<Result> results) {
+String bestOf(List<Result> results) => best(results).protocol;
+
+Result best(List<Result> results) {
   final usable = results.where((r) => r.working > 0).toList()
     ..sort((a, b) {
       final bySpeed = b.speed.compareTo(a.speed);
       return bySpeed != 0 ? bySpeed : a.ping.compareTo(b.ping);
     });
   if (usable.isEmpty) throw NothingWorks();
-  return usable.first.protocol;
+  return usable.first;
 }
 
 List<String> report(List<Result> results) => [
       for (final r in results) ...[
         '${protocolLabels[r.protocol]}: ${r.working}/${r.samples.length} servers, '
-            '${(r.speed / 1024).round()} KB/s',
+            '${(r.speed / 1024).round()} KB/s${r.port == 0 ? '' : ', port ${r.port}'}',
         for (final s in r.samples)
           '  ${s.server}: ${s.speed > 0 ? '${(s.speed / 1024).round()} KB/s, ${s.ping} ms' : s.error}',
+        for (final note in r.notes) '  $note',
       ]
     ];
 
@@ -140,7 +145,100 @@ String _why(Object e) {
   return text.length > 160 ? text.substring(0, 160) : text;
 }
 
+/// One protocol on all of [chosen], in one engine; [ports] overrides the usual port per server.
+Future<Result> _round({
+  required String protocol,
+  required Provider provider,
+  required List<(String, DataCenter)> chosen,
+  required Future<void> Function(Map<String, Object> config) start,
+  required Future<void> Function() stop,
+  required void Function(String text) tick,
+  required bool Function() cancelled,
+  Future<void> Function(IkeLogin login)? startIke,
+  List<int>? ports,
+}) async {
+  final label = protocolLabels[protocol]!;
+  final result = Result(protocol, [for (final (name, _) in chosen) Sample(name)]);
+  final tunnels = <int, Tunnel>{};
+  try {
+    for (var i = 0; i < chosen.length; i++) {
+      if (cancelled()) throw Cancelled();
+      try {
+        tunnels[i] = await provider.tunnel(protocol, chosen[i].$2, 0, ports?[i] ?? 0);
+      } catch (e) {
+        result.samples[i].error = _why(e);
+      }
+    }
+    if (tunnels.isEmpty) return result;
+    if (protocol == 'ikev2') {
+      // Android's own VPN carries the whole phone: one server at a time, asked directly
+      for (final MapEntry(key: i, value: tunnel) in tunnels.entries) {
+        if (cancelled()) throw Cancelled();
+        final sample = result.samples[i];
+        if (i >= 2 && result.working == 0) {
+          sample.error = 'skipped: IKEv2 failed on the first two servers';
+          continue;
+        }
+        tick('$label · ${sample.server}');
+        try {
+          await startIke!(tunnel.ike!);
+          final ping = await _firstReply(0, cancelled);
+          sample
+            ..speed = await _pageSpeed(0)
+            ..ping = ping;
+        } on Cancelled {
+          rethrow;
+        } catch (e) {
+          sample.error = _why(e);
+        } finally {
+          await stop();
+        }
+      }
+      return result;
+    }
+    final indexes = tunnels.keys.toList();
+    final listen = Map.fromIterables(indexes, await _freePorts(indexes.length));
+    try {
+      await start(buildTestConfig([for (final i in indexes) (tunnels[i]!, listen[i]!)]));
+      // connect to all servers at once, then time the downloads one at a time
+      final pings = await Future.wait([
+        for (final i in indexes)
+          _firstReply(listen[i]!, cancelled).then<int?>((v) => v).catchError((Object e) {
+            result.samples[i].error = 'did not connect: ${_why(e)}';
+            return null;
+          })
+      ]);
+      for (var k = 0; k < indexes.length; k++) {
+        if (cancelled()) throw Cancelled();
+        final i = indexes[k];
+        if (pings[k] == null) continue;
+        tick('$label · ${result.samples[i].server}');
+        try {
+          result.samples[i]
+            ..speed = await _pageSpeed(listen[i]!)
+            ..ping = pings[k];
+        } catch (e) {
+          result.samples[i].error = 'download failed: ${_why(e)}';
+        }
+      }
+    } catch (e) {
+      if (e is Cancelled) rethrow;
+      for (final i in indexes) {
+        if (result.samples[i].error.isEmpty) result.samples[i].error = _why(e);
+      }
+    } finally {
+      await stop();
+    }
+    return result;
+  } finally {
+    for (final t in tunnels.values) {
+      t.close();
+    }
+  }
+}
+
 /// [start] and [stop] run the engine with a given configuration. [progress] gets (0..1, text).
+/// [servers] best first: the first four are tested; if nothing gets through, the next four.
 Future<List<Result>> runTest({
   required Provider provider,
   required List<(String, DataCenter)> servers,
@@ -150,85 +248,49 @@ Future<List<Result>> runTest({
   required bool Function() cancelled,
   Future<void> Function(IkeLogin login)? startIke, // null: this phone has no IKEv2
 }) async {
-  final chosen = servers.take(testServers).toList();
-  final results = <Result>[];
   final wanted = [for (final p in protocols) if (p != 'ikev2' || startIke != null) p];
-  for (var n = 0; n < wanted.length; n++) {
-    final protocol = wanted[n], label = protocolLabels[protocol]!;
-    progress(n / wanted.length, '$label: connecting');
-    final result = Result(protocol, [for (final (name, _) in chosen) Sample(name)]);
-    results.add(result);
-    final tunnels = <int, Tunnel>{};
-    try {
-      for (var i = 0; i < chosen.length; i++) {
-        if (cancelled()) throw Cancelled();
-        try {
-          tunnels[i] = await provider.tunnel(protocol, chosen[i].$2);
-        } catch (e) {
-          result.samples[i].error = _why(e);
+  final results = <Result>[];
+  for (var from = 0; from < servers.length; from += testServers) {
+    final chosen = servers.skip(from).take(testServers).toList();
+    for (var n = 0; n < wanted.length; n++) {
+      final protocol = wanted[n], label = protocolLabels[protocol]!;
+      void tick(String text) =>
+          progress(n / wanted.length, from == 0 ? text : 'Other locations · $text');
+      Future<Result> round([List<int>? ports]) => _round(
+          protocol: protocol,
+          provider: provider,
+          chosen: chosen,
+          start: start,
+          stop: stop,
+          tick: tick,
+          cancelled: cancelled,
+          startIke: startIke,
+          ports: ports);
+
+      tick('$label: connecting');
+      var result = await round();
+      // the usual port carried nothing: a different one per server, then the winner on all
+      final ports = result.working == 0
+          ? (await provider.alternatives(protocol)).take(chosen.length).toList()
+          : const <int>[];
+      if (ports.isNotEmpty) {
+        final spread = [for (var i = 0; i < chosen.length; i++) ports[i % ports.length]];
+        tick('$label: trying other ports');
+        final scout = await round(spread);
+        var port = 0;
+        var fastest = 0.0;
+        for (var i = 0; i < chosen.length; i++) {
+          if (scout.samples[i].speed > fastest) (fastest, port) = (scout.samples[i].speed, spread[i]);
+        }
+        if (port == 0) {
+          result.notes.add('also tried ports ${ports.join(', ')}: nothing got through');
+        } else {
+          result = await round(List.filled(chosen.length, port))..port = port;
         }
       }
-      if (tunnels.isEmpty) continue;
-      if (protocol == 'ikev2') {
-        // Android's own VPN carries the whole phone: one server at a time, asked directly
-        for (final MapEntry(key: i, value: tunnel) in tunnels.entries) {
-          if (cancelled()) throw Cancelled();
-          final sample = result.samples[i];
-          progress(n / wanted.length, '$label · ${sample.server}');
-          try {
-            await startIke!(tunnel.ike!);
-            final ping = await _firstReply(0, cancelled);
-            sample
-              ..speed = await _pageSpeed(0)
-              ..ping = ping;
-          } on Cancelled {
-            rethrow;
-          } catch (e) {
-            sample.error = _why(e);
-          } finally {
-            await stop();
-          }
-        }
-        continue;
-      }
-      final indexes = tunnels.keys.toList();
-      final ports = Map.fromIterables(indexes, await _freePorts(indexes.length));
-      try {
-        await start(buildTestConfig([for (final i in indexes) (tunnels[i]!, ports[i]!)]));
-        // connect to all servers at once, then time the downloads one at a time
-        final pings = await Future.wait([
-          for (final i in indexes)
-            _firstReply(ports[i]!, cancelled).then<int?>((v) => v).catchError((Object e) {
-              result.samples[i].error = 'did not connect: ${_why(e)}';
-              return null;
-            })
-        ]);
-        for (var k = 0; k < indexes.length; k++) {
-          if (cancelled()) throw Cancelled();
-          final i = indexes[k];
-          if (pings[k] == null) continue;
-          progress(n / wanted.length, '$label · ${result.samples[i].server}');
-          try {
-            result.samples[i]
-              ..speed = await _pageSpeed(ports[i]!)
-              ..ping = pings[k];
-          } catch (e) {
-            result.samples[i].error = 'download failed: ${_why(e)}';
-          }
-        }
-      } catch (e) {
-        if (e is Cancelled) rethrow;
-        for (final i in indexes) {
-          if (result.samples[i].error.isEmpty) result.samples[i].error = _why(e);
-        }
-      } finally {
-        await stop();
-      }
-    } finally {
-      for (final t in tunnels.values) {
-        t.close();
-      }
+      results.add(result);
     }
+    if (results.any((r) => r.working > 0) || from > 0) break; // at most two groups
   }
   if (cancelled()) throw Cancelled();
   progress(1, 'Done');

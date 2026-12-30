@@ -107,6 +107,21 @@ def parse_portmap(data) -> dict:
     return out
 
 
+# other ports to try when 443 is blocked, most likely to pass first
+OTHER_PORTS = {"wireguard": (1194, 53, 65142, 123, 80), "udp": (1194, 53, 54783, 123, 80),
+               "tcp": (587, 22, 8080, 1194, 80, 21), "stealth": (587, 22, 8080, 1194, 21)}
+
+
+def other_ports(data, protocol: str, used: int) -> list:
+    """The ports the server list offers for [protocol] besides [used]."""
+    items = data.get("portmap") if isinstance(data, dict) else None
+    offered = {int(p) for item in items or [] if isinstance(item, dict)
+               and item.get("heading") == HEADINGS.get(protocol)
+               for p in item.get("ports") or [] if str(p).isdigit()}
+    wanted = OTHER_PORTS.get(protocol, ())
+    return [p for p in wanted if p != used and (not offered or p in offered)]
+
+
 def decode_profile(text: str) -> str:
     """ServerConfigs answers with the OpenVPN profile in base64."""
     try:
@@ -250,13 +265,21 @@ class Provider:
         return self._once("groups", lambda: parse_groups(self.call("get_node_list", self.session)))
 
     def ports(self) -> dict:
+        return parse_portmap(self._portmap())
+
+    def _portmap(self):
         def fetch():
             try:
-                return parse_portmap(self.call("get_port_map", self.session.session_auth_hash))
+                return self.call("get_port_map", self.session.session_auth_hash)
             except Exception as e:  # noqa: BLE001
                 log.warning("No port list, using the usual ports: %s", e)
-                return dict(FALLBACK_PORTS)
+                return {}
         return self._once("ports", fetch)
+
+    def alternatives(self, protocol: str) -> list:
+        if protocol not in OTHER_PORTS:
+            return []
+        return other_ports(self._portmap(), protocol, self.ports()[protocol][1])
 
     def profile(self) -> dict:
         return self._once("profile", lambda: parse_ovpn(decode_profile(
@@ -278,7 +301,7 @@ class Provider:
                 return group
         raise ProtocolError("The server list has no details for this location.")
 
-    def tunnel(self, protocol: str, dc, node_index: int = 0) -> Tunnel:
+    def tunnel(self, protocol: str, dc, node_index: int = 0, port: int = 0) -> Tunnel:
         if protocol == "proxy":
             return self._proxy(dc, node_index)
         group = self.group_for(dc)
@@ -286,7 +309,8 @@ class Provider:
         if protocol == "ikev2":
             login = self.ikev2_login()
             return IkeTunnel(node.hostname, login.username, login.password)
-        ip_index, port = self.ports()[protocol]
+        ip_index, usual = self.ports()[protocol]
+        port = port or usual
         ip = node.ips[ip_index]
         if protocol == "wireguard":
             return self._wireguard(group, node, ip, port)

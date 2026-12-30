@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import benchmark
+import ctypes
 import ikev2
 import net_utils  # noqa: E402
 import protocols  # noqa: E402
@@ -160,6 +161,7 @@ class Ikev2(unittest.TestCase):
     def test_password_is_not_in_the_script_and_server_goes_by_environment(self):
         done = mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(ikev2, "WINDOWS", True), \
+                mock.patch.object(ikev2, "dial", return_value=(0, "")) as dial, \
                 mock.patch.object(ikev2.subprocess, "run", return_value=done) as run:
             ikev2.connect(ikev2.IkeTunnel("a.example.com", "user", "secret"))
             self.assertTrue(net_utils.system_route)
@@ -168,17 +170,53 @@ class Ikev2(unittest.TestCase):
         create = run.call_args_list[1]
         self.assertEqual(create.kwargs["env"]["WINDBRO_SERVER"], "a.example.com")
         self.assertNotIn("secret", " ".join(create.args[0]))
-        self.assertEqual(run.call_args_list[2].args[0], ["rasdial", ikev2.NAME, "user", "secret"])
+        dial.assert_called_once_with(ikev2.NAME, "user", "secret")
+        self.assertFalse(any("secret" in str(c) for c in run.call_args_list))
+
+    def test_dial_structure_matches_windows(self):
+        # sizeof(RASDIALPARAMSW) on 64-bit Windows
+        self.assertEqual(ctypes.sizeof(ikev2._DialParams), 2112)
 
     def test_windows_error_is_reported(self):
-        def run(args, **_):
-            failed = args[0] == "rasdial" and len(args) == 4
-            return mock.Mock(returncode=809 if failed else 0, stdout="Remote Access error 809", stderr="")
-
-        with mock.patch.object(ikev2, "WINDOWS", True), mock.patch.object(ikev2.subprocess, "run", run):
+        done = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(ikev2, "WINDOWS", True), \
+                mock.patch.object(ikev2.subprocess, "run", return_value=done), \
+                mock.patch.object(ikev2, "dial", return_value=(809, "no answer")):
             with self.assertRaisesRegex(OSError, "809"):
                 ikev2.connect(ikev2.IkeTunnel("a.example.com", "u", "p"))
         self.assertFalse(net_utils.system_route)
+
+
+class OtherPorts(unittest.TestCase):
+    def test_a_blocked_usual_port_is_replaced_and_remembered(self):
+        def fake(engine, protocol, prov, servers, cancelled, tick, ports=None):
+            used = ports or [443] * len(servers)
+            return benchmark.Result(protocol, [benchmark.Sample(n, 100.0 if p == 53 else 0.0, 9 if p == 53 else None)
+                                               for (n, _), p in zip(servers, used)])
+
+        prov = SimpleNamespace(alternatives=lambda _p: [1194, 53, 123])
+        with mock.patch.object(benchmark, "_round", fake):
+            results = benchmark.run("x", prov, [("a", 1)] * 8, lambda *_: None, lambda: False, ("udp",))
+        winner = benchmark.best(results)
+        self.assertEqual((winner.protocol, winner.port, winner.working), ("udp", 53, 4))
+
+    def test_other_locations_when_nothing_answers(self):
+        names = []
+
+        def fake(engine, protocol, prov, servers, cancelled, tick, ports=None):
+            names.append(servers[0][0])
+            return benchmark.Result(protocol, [benchmark.Sample(n) for n, _ in servers])
+
+        servers = [(f"s{i}", i) for i in range(8)]
+        with mock.patch.object(benchmark, "_round", fake):
+            results = benchmark.run("x", SimpleNamespace(alternatives=lambda _p: []), servers,
+                                    lambda *_: None, lambda: False, ("udp",))
+        self.assertEqual(names, ["s0", "s4"])
+        self.assertEqual(len(results), 2)
+
+    def test_ports_come_from_the_server_list(self):
+        data = {"portmap": [{"heading": "UDP", "ports": ["443", "53", "999"]}]}
+        self.assertEqual(protocols.other_ports(data, "udp", 443), [53])
 
 
 class Relays(unittest.TestCase):

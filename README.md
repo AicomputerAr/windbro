@@ -75,7 +75,8 @@ destinations. On desktop, **Settings → Network test** shows where the connecti
 On the first connection the app tests HTTPS proxy, WireGuard, OpenVPN UDP, OpenVPN TCP, Stealth,
 WStunnel and IKEv2 on the four locations with the lowest ping, loading YouTube through each, and keeps the fastest
 on average. The choice is saved until you press **Settings → Test again** (worth doing after moving to a
-different network). The test takes about 1–3 minutes and roughly 40 MB.
+different network). The test takes about 1–3 minutes and roughly 40 MB. When a protocol fails on its usual
+port, other ports are tried, and four more locations are tested if nothing works on the first four.
 
 IKEv2 uses the client built into the system: Windows, and Android 11 or newer (Android asks once for
 permission to set up the VPN). It is not available on macOS or Linux.
@@ -109,7 +110,9 @@ python -m unittest discover -s tests
 ```
 
 Releases for all platforms are built by [`release.yml`](.github/workflows/release.yml) when a `v*` tag is
-pushed. The Android app lives in [`mobile/`](mobile).
+pushed. The Android app lives in [`mobile/`](mobile). Its engine is built from the sing-box source with OpenVPN
+([`mobile/tool/build_core.sh`](mobile/tool/build_core.sh)), because the plugin's ready-made one leaves it out;
+the first build takes noticeably longer, later ones use the cache.
 
 ## Project layout
 

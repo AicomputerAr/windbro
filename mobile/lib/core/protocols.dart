@@ -115,6 +115,28 @@ Map<String, (int, int)> parsePortmap(Object? data) {
   return out;
 }
 
+// other ports to try when 443 is blocked, most likely to pass first
+const _otherPorts = {
+  'wireguard': [1194, 53, 65142, 123, 80],
+  'udp': [1194, 53, 54783, 123, 80],
+  'tcp': [587, 22, 8080, 1194, 80, 21],
+  'stealth': [587, 22, 8080, 1194, 21],
+};
+
+/// The ports the server list offers for [protocol] besides [used].
+List<int> otherPorts(Object? data, String protocol, int used) {
+  final offered = <int>{
+    for (final item in (data is Map ? data['portmap'] as List? : null) ?? const [])
+      if (item is Map && item['heading'] == _headings[protocol])
+        for (final p in (item['ports'] as List?) ?? const [])
+          if (int.tryParse('$p') != null) int.parse('$p')
+  };
+  return [
+    for (final p in _otherPorts[protocol] ?? const <int>[])
+      if (p != used && (offered.isEmpty || offered.contains(p))) p
+  ];
+}
+
 /// ServerConfigs answers with the OpenVPN profile in base64.
 String decodeProfile(String text) {
   try {
@@ -270,14 +292,20 @@ class Provider {
   Future<Map<int, Group>> _groups() =>
       _once('groups', () async => parseGroups(await api((a) => a.getNodeList(session))));
 
-  Future<Map<String, (int, int)>> _ports() => _once('ports', () async {
+  Future<Object> _portmap() => _once('ports', () async {
         try {
-          return parsePortmap(await api((a) => a.getPortMap(session.hash)));
+          return await api((a) => a.getPortMap(session.hash)) ?? const <String, Object>{};
         } catch (e) {
           netLog?.call('no port list, using the usual ports: $e');
-          return <String, (int, int)>{...fallbackPorts};
+          return const <String, Object>{};
         }
       });
+
+  Future<Map<String, (int, int)>> _ports() async => parsePortmap(await _portmap());
+
+  Future<List<int>> alternatives(String protocol) async => _otherPorts.containsKey(protocol)
+      ? otherPorts(await _portmap(), protocol, (await _ports())[protocol]!.$2)
+      : const [];
 
   Future<Map<String, Object>> _profile() => _once('profile',
       () async => parseOvpn(decodeProfile('${await api((a) => a.getOpenVpnProfile(session.hash))}')));
@@ -296,7 +324,7 @@ class Provider {
     throw ProtocolError('The server list has no details for this location.');
   }
 
-  Future<Tunnel> tunnel(String protocol, DataCenter dc, [int node = 0]) async {
+  Future<Tunnel> tunnel(String protocol, DataCenter dc, [int node = 0, int usePort = 0]) async {
     if (protocol == 'proxy') return _proxy(dc, node);
     final group = await _groupFor(dc);
     final chosen = group.nodes[node % group.nodes.length];
@@ -305,7 +333,8 @@ class Provider {
           'ikev2', () async => (await api((a) => a.getIkev2Credentials(session.hash))) as ProxyCreds);
       return Tunnel(const {}, ike: (host: chosen.hostname, user: login.username, password: login.password));
     }
-    final (index, port) = (await _ports())[protocol]!;
+    final (index, usual) = (await _ports())[protocol]!;
+    final port = usePort == 0 ? usual : usePort;
     final ip = chosen.ips[index];
     if (protocol == 'wireguard') return _wireguard(group, chosen, ip, port);
     final login = await _login();

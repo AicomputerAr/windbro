@@ -64,6 +64,7 @@ class Store {
   int? lastServer;
   String netMode = 'auto', lastMode = 'plain';
   String protocol = ''; // chosen by the automatic test; empty until it has run
+  int port = 0; // the port that got through in the test; 0 = the usual one
 
   Future<void> load() async {
     try {
@@ -79,6 +80,7 @@ class Store {
       netMode = j['netMode'] as String? ?? 'auto';
       lastMode = j['lastMode'] as String? ?? 'plain';
       protocol = j['protocol'] as String? ?? '';
+      port = j['port'] as int? ?? 0;
       dark = j['dark'] != false;
       lastServer = (j['lastServer'] as num?)?.toInt();
     } catch (_) {
@@ -97,6 +99,7 @@ class Store {
         'netMode': netMode,
         'lastMode': lastMode,
         'protocol': protocol,
+        'port': port,
         'lastServer': lastServer,
       }));
 
