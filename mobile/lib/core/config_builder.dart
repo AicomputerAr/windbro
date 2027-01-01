@@ -15,6 +15,9 @@ const _alwaysRealDns = ['msftncsi.com', 'msftconnecttest.com'];
 
 typedef ResolvedHost = ({String hostname, String address});
 
+/// ('exclude' | 'include' | 'off', package names): which apps skip or use the VPN.
+typedef Split = (String, List<String>);
+
 String parentDomain(String host) {
   final labels = host.split('.').where((l) => l.isNotEmpty).toList();
   return labels.length > 2 ? labels.sublist(labels.length - 2).join('.') : labels.join('.');
@@ -52,7 +55,9 @@ Map<String, Object> buildTestConfig(List<(Tunnel, int)> tunnels) {
 /// [ownPackage] is left outside the VPN, so this app's API calls go direct.
 Map<String, Object> buildConfig(
     List<ResolvedHost> hosts, String username, String password, String ownPackage,
-    [String mode = 'plain', Tunnel? tunnel]) {
+    [String mode = 'plain', Tunnel? tunnel, Split split = const ('off', <String>[])]) {
+  final (splitMode, chosen) = split;
+  final others = [for (final p in chosen) if (p != ownPackage) p];
   if (hosts.isEmpty && tunnel == null) throw ArgumentError('At least one proxy host is required.');
   final outbounds = <Map<String, Object>>[];
   final members = <String>[];
@@ -132,7 +137,11 @@ Map<String, Object> buildConfig(
         // Not 'system' or 'mixed': this app is excluded from its own VPN, so TCP replies from a
         // system-stack listener would never get back into the tunnel. gVisor stays in userspace.
         'stack': 'gvisor',
-        'exclude_package': [ownPackage],
+        // Android takes one list or the other. Either way this app itself stays outside.
+        if (splitMode == 'include' && others.isNotEmpty)
+          'include_package': others
+        else
+          'exclude_package': [ownPackage, if (splitMode == 'exclude') ...others],
       },
       {'type': 'mixed', 'tag': 'probe-in', 'listen': '127.0.0.1', 'listen_port': probePort},
     ],

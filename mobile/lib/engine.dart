@@ -2,6 +2,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:sing_box/sing_box.dart';
@@ -33,10 +34,10 @@ class Engine {
   Future<bool> ikeSupported() async => await _native.invokeMethod<bool>('ikeSupported') ?? false;
   Future<bool> ikeUp() async => await _native.invokeMethod<bool>('ikeUp') ?? false;
 
-  Future<void> startIke(IkeLogin login) async {
+  Future<void> startIke(IkeLogin login, {int seconds = 20}) async {
     await stop();
-    await _native.invokeMethod(
-        'ikeStart', {'server': login.host, 'user': login.user, 'password': login.password});
+    await _native.invokeMethod('ikeStart',
+        {'server': login.host, 'user': login.user, 'password': login.password, 'seconds': seconds});
     adoptIke();
   }
 
@@ -69,18 +70,18 @@ class Engine {
 
   Tunnel? _tunnel; // the protocol in use; Stealth and WStunnel live as long as the connection
 
-  Future<void> start(List<String> hostnames, ProxyCreds creds, String mode) async {
+  Future<void> start(List<String> hostnames, ProxyCreds creds, String mode, Split split) async {
     final hosts = await resolveHosts(hostnames);
-    final config = buildConfig(hosts, creds.username, creds.password, _package, mode);
+    final config = buildConfig(hosts, creds.username, creds.password, _package, mode, null, split);
     await _box.connect(jsonEncode(config), applyRules: false);
     _tunnel?.close();
     _tunnel = null;
   }
 
-  Future<void> startTunnel(Tunnel tunnel) async {
+  Future<void> startTunnel(Tunnel tunnel, Split split) async {
     final old = _tunnel;
     _tunnel = tunnel;
-    final config = buildConfig(const [], '', '', _package, 'plain', tunnel);
+    final config = buildConfig(const [], '', '', _package, 'plain', tunnel, split);
     await _box.connect(jsonEncode(config), applyRules: false);
     old?.close();
   }
@@ -99,6 +100,15 @@ class Engine {
     _tunnel?.close();
     _tunnel = null;
   }
+
+  /// The apps that have an icon on the phone, without this one.
+  Future<List<({String package, String name})>> apps() async {
+    final list = await _native.invokeListMethod<Map<Object?, Object?>>('apps') ?? const [];
+    return [for (final a in list) (package: '${a['package']}', name: '${a['name']}')];
+  }
+
+  Future<Uint8List?> appIcon(String package) =>
+      _native.invokeMethod<Uint8List>('appIcon', {'package': package});
 
   Future<String> abi() async => await _native.invokeMethod<String>('abi') ?? '';
   Future<String> cacheDir() async => await _native.invokeMethod<String>('cacheDir') ?? '';

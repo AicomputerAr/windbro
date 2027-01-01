@@ -8,7 +8,11 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import select
+import socket
+import struct
 import subprocess
+import time
 from dataclasses import dataclass
 
 import net_utils
@@ -27,6 +31,66 @@ Set-VpnConnectionIPsecConfiguration -ConnectionName '{NAME}' -AuthenticationTran
   -CipherTransformConstants GCMAES256 -EncryptionMethod AES256 -IntegrityCheckMethod SHA256 `
   -DHGroup ECP384 -PfsGroup ECP384 -Force
 """
+
+
+def _hello(spi: bytes) -> bytes:
+    """The first IKEv2 message (IKE_SA_INIT). Any server that hears it answers, if only to refuse."""
+    def payload(next_type: int, body: bytes) -> bytes:
+        return struct.pack(">BBH", next_type, 0, 4 + len(body)) + body
+
+    # AES-GCM-256, SHA-256 / SHA-512, and the usual key exchange groups
+    wanted = [(1, 20, 256), (2, 5, 0), (2, 7, 0), (4, 31, 0), (4, 19, 0), (4, 20, 0), (4, 14, 0)]
+    transforms = b""
+    for i, (kind, number, bits) in enumerate(wanted):
+        attribute = struct.pack(">HH", 0x800E, bits) if bits else b""
+        transforms += struct.pack(">BBHBBH", 0 if i == len(wanted) - 1 else 3, 0, 8 + len(attribute),
+                                  kind, 0, number) + attribute
+    proposal = struct.pack(">BBHBBBB", 0, 0, 8 + len(transforms), 1, 1, 0, len(wanted)) + transforms
+    body = (payload(34, proposal)                                   # security association, then
+            + payload(40, struct.pack(">HH", 31, 0) + os.urandom(32))  # key exchange, then
+            + payload(0, os.urandom(32)))                           # nonce
+    return spi + bytes(8) + struct.pack(">BBBBII", 33, 0x20, 34, 0x08, 0, 28 + len(body)) + body
+
+
+def probe(ip: str, timeout: float = 2.5, ports: tuple = (500, 4500)) -> int | None:
+    """Milliseconds until [ip] answers IKEv2, or None. A few seconds here save a long silent dial."""
+    spi = os.urandom(8)
+    hello = _hello(spi)
+    sockets: dict = {}
+    try:
+        for port in ports:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setblocking(False)
+            s.connect((ip, port))
+            sockets[s] = bytes(4) if port == 4500 else b""  # the marker IKE carries on 4500
+        started = time.monotonic()
+        sends = [0.0, 1.0]  # once more, in case the first was lost
+        while (passed := time.monotonic() - started) < timeout:
+            if sends and passed >= sends[0]:
+                sends.pop(0)
+                for s, marker in sockets.items():
+                    try:
+                        s.send(marker + hello)
+                    except OSError:
+                        pass
+            ready = select.select(list(sockets), [], [], 0.1)[0]
+            for s in ready:
+                try:
+                    reply = s.recv(4096)[len(sockets[s]):]
+                except OSError:  # "port unreachable": nobody there
+                    sockets.pop(s)
+                    s.close()
+                    continue
+                if len(reply) >= 28 and reply[:8] == spi and reply[19] & 0x20:
+                    return max(1, round((time.monotonic() - started) * 1000))
+            if not sockets:
+                break
+        return None
+    except OSError:
+        return None
+    finally:
+        for s in sockets:
+            s.close()
 
 
 @dataclass

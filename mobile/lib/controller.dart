@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -196,6 +197,9 @@ class AppController extends ChangeNotifier {
   }
 
   // ---------- sign-in ----------
+  /// Called when a sign-in form appears, so the way to the API is known before it is needed.
+  Future<void> warmUp() => _api.warmUp();
+
   Future<AuthToken> requestToken(String user, String password) =>
       _call((a) => a.requestAuthToken(user, password));
 
@@ -403,8 +407,45 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---------- apps and the VPN ----------
+  Future<List<({String package, String name})>> installedApps() => engine.apps();
+  Future<Uint8List?> appIcon(String package) => engine.appIcon(package);
+
+  /// Nothing is split while the list is empty.
+  Split get split => store.splitMode != 'off' && store.splitApps.isNotEmpty
+      ? (store.splitMode, store.splitApps)
+      : const ('off', <String>[]);
+
+  /// Without the apps that were removed since: Android refuses a list with none left.
+  Future<Split> _installedSplit() async {
+    final (mode, chosen) = split;
+    if (mode == 'off') return split;
+    final installed = {for (final a in await engine.apps()) a.package};
+    final left = [for (final p in chosen) if (installed.contains(p)) p];
+    if (left.isNotEmpty) return (mode, left);
+    _say('The chosen apps are no longer installed, so every app uses the VPN.');
+    return const ('off', <String>[]);
+  }
+
+  Future<void> setSplit(String mode, List<String> apps) async {
+    store
+      ..splitMode = mode
+      ..splitApps = apps;
+    await store.save();
+    notifyListeners();
+    if (link == Link.connected || link == Link.connecting) {
+      _say('Disconnect and connect again to apply the change.');
+    }
+  }
+
+  /// The protocol and port to connect with. Android's IKEv2 can't split by app, so then the best
+  /// other protocol of the test is used.
+  (String, int) get activeProtocol => store.protocol == 'ikev2' && split.$1 != 'off'
+      ? (store.fallback.isEmpty ? 'proxy' : store.fallback, store.fallbackPort)
+      : (store.protocol, store.port);
+
   // ---------- protocol ----------
-  String get protocolLabel => protocolLabels[store.protocol] ?? 'Chosen at the first connection';
+  String get protocolLabel => protocolLabels[activeProtocol.$1] ?? 'Chosen at the first connection';
 
   Provider _provider(Session s, ProxyCreds c) => Provider(
       (fn) => _call(fn), s, c, (user) => store.wgKeys(user, newWgKeys),
@@ -459,7 +500,8 @@ class AppController extends ChangeNotifier {
       final ike = await engine.ikeSupported();
       if (!ike) _log('IKEv2 is skipped: it needs Android 11 or newer.');
       final results = await runTest(
-          startIke: ike ? engine.startIke : null,
+          // the test only dials servers that answered, so it need not wait as long
+          startIke: ike ? (login) => engine.startIke(login, seconds: 15) : null,
           provider: _provider(s, creds),
           servers: _testServers(),
           start: engine.startTest,
@@ -470,6 +512,9 @@ class AppController extends ChangeNotifier {
       final winner = best(results);
       store.protocol = winner.protocol;
       store.port = winner.port;
+      final other = runnerUp(results);
+      store.fallback = other?.protocol ?? '';
+      store.fallbackPort = other?.port ?? 0;
       await store.save();
       _say('Best protocol for this network: ${protocolLabels[store.protocol]}');
       return true;
@@ -566,7 +611,7 @@ class AppController extends ChangeNotifier {
       store.lastCountry = server.country;
       store.lastServer = server.dc.id;
       await store.save();
-      _set(Link.connected, '$label\n${protocolLabels[store.protocol] ?? protocolLabels['proxy']}  ·  $ip');
+      _set(Link.connected, '$label\n${protocolLabels[activeProtocol.$1] ?? protocolLabels['proxy']}  ·  $ip');
       _schedule(now: true);
       return true;
     } catch (e) {
@@ -583,8 +628,10 @@ class AppController extends ChangeNotifier {
   /// Starts the tunnel, trying each way of getting past a filter until traffic flows.
   /// Returns the public IP, or null if cancelled.
   Future<String?> _startThrough(Server server, ProxyCreds creds, int mine, Session s) async {
-    if (store.protocol.isNotEmpty && store.protocol != 'proxy') {
-      return _startProtocol(server, creds, mine, s);
+    final protocol = activeProtocol.$1;
+    final apps = await _installedSplit();
+    if (protocol.isNotEmpty && protocol != 'proxy') {
+      return _startProtocol(server, creds, mine, s, apps);
     }
     final modes = store.netMode == 'auto'
         ? [store.lastMode, ...netModes.where((m) => m != store.lastMode)]
@@ -592,7 +639,7 @@ class AppController extends ChangeNotifier {
     Object? last;
     for (final mode in modes) {
       _log('anti-filtering: ${netModeLabels[mode]}');
-      await engine.start(server.dc.tunnelHostnames, creds, mode);
+      await engine.start(server.dc.tunnelHostnames, creds, mode, apps);
       if (mine != _attempt) return null;
       try {
         final ip = await publicIp().timeout(const Duration(seconds: 12));
@@ -609,20 +656,22 @@ class AppController extends ChangeNotifier {
   }
 
   /// The protocol the test chose; a second server of the city if the first stays silent.
-  Future<String?> _startProtocol(Server server, ProxyCreds creds, int mine, Session s) async {
+  Future<String?> _startProtocol(
+      Server server, ProxyCreds creds, int mine, Session s, Split apps) async {
+    final (protocol, port) = activeProtocol;
     final provider = _provider(s, creds);
     Object? last;
     for (var node = 0; node < 2; node++) {
       try {
-        final tunnel = await provider.tunnel(store.protocol, server.dc, node, store.port);
+        final tunnel = await provider.tunnel(protocol, server.dc, node, port);
         if (mine != _attempt) {
           tunnel.close();
           return null;
         }
-        _log('protocol: ${protocolLabels[store.protocol]}');
+        _log('protocol: ${protocolLabels[protocol]}');
         final login = tunnel.ike;
         if (login == null) {
-          await engine.startTunnel(tunnel);
+          await engine.startTunnel(tunnel, apps);
         } else {
           _ikeStart = _ikeLast = null;
           await engine.startIke(login);

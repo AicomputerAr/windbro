@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import queue
+import threading
 import webbrowser
 
 import flet as ft
@@ -26,6 +27,7 @@ from windscribe_api import ApiError, NetworkError, ProxyCreds, WindscribeApi
 from multi_account import MultiAccountMixin
 from arm_ui import ArmScreensMixin
 from protocol_ui import ProtocolMixin
+from split_ui import SplitMixin
 
 log = logging.getLogger("ui")
 ACTIVE = ("connecting", "connected", "reconnecting")
@@ -46,7 +48,7 @@ def fmt_speed(bps: float) -> str:
     return f"{bps:.1f} GB/s"
 
 
-class App(MultiAccountMixin, ArmScreensMixin, ProtocolMixin):
+class App(MultiAccountMixin, ArmScreensMixin, ProtocolMixin, SplitMixin):
     def __init__(self, page: ft.Page) -> None:
         self.page = page
         self.q: queue.Queue = queue.Queue()  # messages from the engine and tray threads
@@ -233,6 +235,7 @@ class App(MultiAccountMixin, ArmScreensMixin, ProtocolMixin):
                            options=[ft.DropdownOption(key=k, text=v) for k, v in netfix.LABELS.items()],
                            on_select=self.set_net_mode)
         self.protocol_text = muted(self.protocol_label(), 11)
+        self.split_text = muted(self.split_label(), 11)
         items = [
             heading("Settings"),
             card(ft.Column([self.profile_name, self.profile_data], spacing=2)),
@@ -246,6 +249,9 @@ class App(MultiAccountMixin, ArmScreensMixin, ProtocolMixin):
             card(ft.Row([ft.Icon(ft.Icons.SWAP_HORIZ),
                          ft.Column([ft.Text("Protocol (automatic)"), self.protocol_text], spacing=0, expand=True),
                          ft.TextButton("Test again", on_click=self.retest_clicked)])),
+            card(ft.Row([ft.Icon(ft.Icons.APPS),
+                         ft.Column([ft.Text("Apps and the VPN"), self.split_text], spacing=0, expand=True),
+                         ft.Icon(ft.Icons.CHEVRON_RIGHT, color=MUTED)]), ink=True, on_click=self.show_split),
             row(ft.Icons.NETWORK_CHECK, "Network test", self.network_test),
             row(ft.Icons.FOLDER_OUTLINED, "Open log folder", self.open_logs),
         ]
@@ -264,6 +270,8 @@ class App(MultiAccountMixin, ArmScreensMixin, ProtocolMixin):
     def screen(self, which) -> None:
         for c in self.screens:
             c.visible = c is which
+        if which in (self.login, self.accounts_screen):  # a sign-in may follow: find the way now
+            threading.Thread(target=self.api.warm_up, daemon=True).start()
         # the tabs only make sense once signed in (Accounts is also reachable before)
         self.nav.visible = self.sess is not None and which in (*self.tabs, self.tools_screen)
         if which in self.tabs:

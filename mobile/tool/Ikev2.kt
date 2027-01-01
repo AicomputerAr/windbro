@@ -40,7 +40,7 @@ class Ikev2(private val activity: Activity) {
     private fun manager() = activity.getSystemService(VpnManager::class.java)
 
     @TargetApi(30)
-    fun start(server: String, user: String, password: String, result: MethodChannel.Result) {
+    fun start(server: String, user: String, password: String, seconds: Int, result: MethodChannel.Result) {
         if (!supported()) {
             result.error("ikev2", "This phone has no built-in IKEv2 (Android 11 or newer is needed).", null)
             return
@@ -82,7 +82,7 @@ class Ikev2(private val activity: Activity) {
                 callback = cb
                 @Suppress("DEPRECATION")
                 manager().startProvisionedVpnProfile()
-                main.postDelayed({ finish("The IKEv2 server did not answer.") }, 20000)
+                main.postDelayed({ finish("The IKEv2 server did not answer.") }, seconds * 1000L)
             } catch (e: Exception) {
                 finish(e.message ?: e.javaClass.simpleName)
             }

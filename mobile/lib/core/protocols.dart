@@ -313,6 +313,9 @@ class Provider {
   Future<ProxyCreds> _login() => _once(
       'login', () async => (await api((a) => a.getOpenVpnCredentials(session.hash))) as ProxyCreds);
 
+  /// The name of the first server of [dc], as IKEv2 dials it.
+  Future<String> ikeHost(DataCenter dc) async => (await _groupFor(dc)).nodes.first.hostname;
+
   Future<Group> _groupFor(DataCenter dc) async {
     final groups = await _groups();
     final direct = groups[dc.id];

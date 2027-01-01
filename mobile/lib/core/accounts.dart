@@ -65,6 +65,10 @@ class Store {
   String netMode = 'auto', lastMode = 'plain';
   String protocol = ''; // chosen by the automatic test; empty until it has run
   int port = 0; // the port that got through in the test; 0 = the usual one
+  String fallback = ''; // the best protocol besides IKEv2, used while apps are split
+  int fallbackPort = 0;
+  String splitMode = 'off'; // 'exclude' or 'include' the apps below
+  List<String> splitApps = [];
 
   Future<void> load() async {
     try {
@@ -81,6 +85,10 @@ class Store {
       lastMode = j['lastMode'] as String? ?? 'plain';
       protocol = j['protocol'] as String? ?? '';
       port = j['port'] as int? ?? 0;
+      fallback = j['fallback'] as String? ?? '';
+      fallbackPort = j['fallbackPort'] as int? ?? 0;
+      splitMode = j['splitMode'] as String? ?? 'off';
+      splitApps = [for (final p in (j['splitApps'] as List?) ?? const []) '$p'];
       dark = j['dark'] != false;
       lastServer = (j['lastServer'] as num?)?.toInt();
     } catch (_) {
@@ -100,6 +108,10 @@ class Store {
         'lastMode': lastMode,
         'protocol': protocol,
         'port': port,
+        'fallback': fallback,
+        'fallbackPort': fallbackPort,
+        'splitMode': splitMode,
+        'splitApps': splitApps,
         'lastServer': lastServer,
       }));
 

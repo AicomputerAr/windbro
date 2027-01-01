@@ -9,9 +9,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
+import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.concurrent.thread
 import io.flutter.embedding.android.FlutterActivity
@@ -86,7 +89,8 @@ class MainActivity : FlutterActivity() {
                     "ikeSupported" -> result.success(ike.supported())
                     "ikeStart" -> if (Build.VERSION.SDK_INT >= 30) {
                         ike.start(call.argument<String>("server")!!, call.argument<String>("user")!!,
-                            call.argument<String>("password")!!, result)
+                            call.argument<String>("password")!!,
+                            call.argument<Int>("seconds") ?: 20, result)
                     } else {
                         result.error("ikev2", "IKEv2 needs Android 11 or newer.", null)
                     }
@@ -97,6 +101,21 @@ class MainActivity : FlutterActivity() {
                     "ikeUp" -> result.success(ike.up())
                     "ikeBytes" -> result.success(ike.bytes())
                     "packageName" -> result.success(packageName)
+                    "apps" -> thread {
+                        try {
+                            val list = launchableApps()
+                            runOnUiThread { result.success(list) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("apps", e.message, null) }
+                        }
+                    }
+                    "appIcon" -> {
+                        val name = call.argument<String>("package")!!
+                        thread {
+                            val png = runCatching { iconOf(name) }.getOrNull()
+                            runOnUiThread { result.success(png) }
+                        }
+                    }
                     "abi" -> result.success(Build.SUPPORTED_ABIS.first())
                     "cacheDir" -> result.success(cacheDir.absolutePath)
                     "install" -> {
@@ -117,6 +136,27 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    // the apps the launcher shows; the manifest's <queries> entry makes them visible to us
+    private fun launchableApps(): List<Map<String, String>> {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        val found = packageManager.queryIntentActivities(launcher, 0)
+        return found
+            .distinctBy { it.activityInfo.packageName }
+            .filter { it.activityInfo.packageName != packageName }
+            .map { mapOf("package" to it.activityInfo.packageName, "name" to it.loadLabel(packageManager).toString()) }
+    }
+
+    private fun iconOf(name: String): ByteArray {
+        val drawable = packageManager.getApplicationIcon(name)
+        val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+        drawable.setBounds(0, 0, 96, 96)
+        drawable.draw(Canvas(bitmap))
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        return out.toByteArray()
     }
 
     private fun notifyUser(title: String?, text: String?) {

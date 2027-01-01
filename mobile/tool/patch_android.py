@@ -38,6 +38,14 @@ sub(manifest, r"</application>", '''    <service
 sub(manifest, r"<application", '<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
     '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>\n    <application')
 
+# lets the "Apps and the VPN" screen (and the engine) see the apps that have a launcher icon
+LAUNCHER = ('<intent>\n            <action android:name="android.intent.action.MAIN"/>\n'
+            '            <category android:name="android.intent.category.LAUNCHER"/>\n        </intent>')
+if "<queries>" in manifest.read_text(encoding="utf-8"):
+    sub(manifest, r"<queries>", "<queries>\n        " + LAUNCHER)
+else:
+    sub(manifest, r"<application", "<queries>\n        " + LAUNCHER + "\n    </queries>\n    <application")
+
 shutil.copy("tool/MainActivity.kt", APP / "src/main/kotlin/com/windbro/windbro_mobile/MainActivity.kt")
 
 shutil.copy("tool/Ikev2.kt", APP / "src/main/kotlin/com/windbro/windbro_mobile/Ikev2.kt")

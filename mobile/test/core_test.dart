@@ -51,6 +51,20 @@ void main() {
     expect([...records[0].sublist(5), ...records[1].sublist(5)], body);
   });
 
+  test('apps that skip or use the VPN', () {
+    Map<Object?, Object?> tun(Split split) {
+      final config = buildConfig(
+          [(hostname: 'a.example', address: '203.0.113.1')], 'u', 'p', 'me', 'plain', null, split);
+      return (config['inbounds'] as List).first as Map;
+    }
+
+    expect(tun(('off', ['x']))['exclude_package'], ['me']);
+    expect(tun(('exclude', ['x', 'me']))['exclude_package'], ['me', 'x']);
+    final only = tun(('include', ['x']));
+    expect((only['include_package'], only.containsKey('exclude_package')), (['x'], false));
+    expect(tun(('include', []))['exclude_package'], ['me']);
+  });
+
   test('update picking', () {
     expect(isNewer('v1.10.0', '1.9.3'), true);
     expect(isNewer('v1.0.0', '1.0.0'), false);

@@ -1,6 +1,7 @@
 /// Windscribe API client: the Dart port of windscribe_api.py (GPL-3.0-or-later).
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -181,6 +182,60 @@ class WindscribeApi {
   HttpClient? _split; // used when the server name is filtered
   bool _preferSplit = false;
   String? _workingDomain;
+  HttpClient? _route; // the way that answered first when all were tried at once
+  Future<void>? _finding;
+
+  /// Finds a way to the API before it is needed, so sign-in doesn't wait on blocked ones.
+  Future<void> warmUp() {
+    if (!_direct || _route != null) return Future.value();
+    return _finding ??= _findRoute().whenComplete(() => _finding = null);
+  }
+
+  /// Every domain and every anti-filtering mode at once. Only a bare HEAD request is sent.
+  Future<void> _findRoute() async {
+    final domains = <String>[
+      if (_workingDomain != null) _workingDomain!,
+      ..._staticDomains.where((d) => d != _workingDomain),
+    ];
+    final found = Completer<(String, HttpClient)?>();
+    var left = domains.length * netModes.length;
+    Future<void> attempt(String domain, int port) async {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 6)
+        ..findProxy = (_) => 'PROXY 127.0.0.1:$port';
+      try {
+        final request = await client.headUrl(Uri.parse('https://api.$domain/'));
+        request.followRedirects = false;
+        final response = await request.close().timeout(const Duration(seconds: 6));
+        await response.drain<void>();
+        if (!found.isCompleted) {
+          found.complete((domain, client));
+          return;
+        }
+      } catch (_) {
+        // blocked this way
+      }
+      client.close(force: true);
+    }
+
+    try {
+      for (final mode in netModes) {
+        final port = await fragmentPort(mode);
+        for (final domain in domains) {
+          unawaited(attempt(domain, port).whenComplete(() {
+            if (--left == 0 && !found.isCompleted) found.complete(null);
+          }));
+        }
+      }
+      final first = await found.future.timeout(const Duration(seconds: 8), onTimeout: () => null);
+      if (first != null) {
+        _workingDomain = first.$1;
+        _route = first.$2;
+      }
+    } catch (_) {
+      // the requests still try one way after another
+    }
+  }
 
   Future<AuthToken> requestAuthToken(String username, String password) async =>
       parseAuthToken(await _call('POST', (t) => signedPath('AuthToken/login', t, authenticated: false),
@@ -276,6 +331,7 @@ class WindscribeApi {
 
   Future<Object?> _call(String method, String Function(int) path,
       {Object? body, String? bearer, bool assets = false, bool raw = false, bool form = false}) async {
+    await warmUp();
     final candidates = <String>[
       if (_workingDomain != null) _workingDomain!,
       ..._staticDomains.where((d) => d != _workingDomain),
@@ -316,6 +372,17 @@ class WindscribeApi {
     Future<Object?> via(bool split) async => _sendWith(
         split ? await _splitClient() : _client, domain, method, path, body, bearer, assets, raw, form);
     if (!_direct) return via(false);
+    final route = _route;
+    if (route != null) {
+      try {
+        return await _sendWith(route, domain, method, path, body, bearer, assets, raw, form);
+      } on ApiError {
+        rethrow;
+      } catch (_) {
+        _route = null; // the network changed: fall back, and look again next time
+        route.close(force: true);
+      }
+    }
     final first = _preferSplit;
     try {
       return await via(first);

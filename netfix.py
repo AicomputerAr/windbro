@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Optional
 
 log = logging.getLogger("netfix")
@@ -256,6 +257,22 @@ def mode_order(hostnames: list, setting: str = "auto", last: str = "plain") -> l
         tried = {m: [pool.submit(handshake, h, m) for h in hosts] for m in base}
         passed = [m for m in base if any(f.result() is not None for f in tried[m])]
     return passed + [m for m in base if m not in passed]
+
+
+def first_path(hosts: list, wait: float = 8.0) -> Optional[tuple]:
+    """(host, mode) of the first TLS handshake that gets through. All are asked at the same time, so
+    a blocked name or mode costs nothing. Only connects: no request is sent."""
+    pool = ThreadPoolExecutor(max_workers=len(hosts) * len(MODES) or 1)
+    asked = {pool.submit(handshake, host, mode): (host, mode) for mode in MODES for host in hosts}
+    try:
+        for done in as_completed(asked, timeout=wait):
+            if done.result() is not None:
+                return asked[done]
+    except FutureTimeout:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return None
 
 
 def diagnose(hostnames: list) -> str:

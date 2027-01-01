@@ -15,6 +15,7 @@ PROBE_PORT = 20808
 # where Iran's filtering DNS sends blocked names; refused so programs look the name up again
 POISON_RANGES = ("10.10.34.0/24", "2001:4188:2:600:10:10:34:0/120")
 PROXY_TAG = "proxy"
+BYPASS_TAG = "bypass"  # for programs the person keeps off the VPN
 # Windows' connectivity check needs real DNS answers.
 ALWAYS_REAL_DNS = ("msftncsi.com", "msftconnecttest.com")
 
@@ -51,8 +52,18 @@ def build_test_config(tunnels: list, log_path: str) -> dict:
     }
 
 
+def _split_rule(mode: str, apps: list) -> dict:
+    if mode == "exclude":
+        return {"process_name": apps, "action": "route", "outbound": BYPASS_TAG}
+    # everything from the adapter that is not a chosen program; the app's own test listener stays in
+    return {"type": "logical", "mode": "and",
+            "rules": [{"inbound": ["tun-in"]}, {"process_name": apps, "invert": True}],
+            "action": "route", "outbound": BYPASS_TAG}
+
+
 def build_config(hosts: list, username: str, password: str, log_path: str,
-                 app_process_names: list, port: int = 443, mode: str = "plain", tunnel=None) -> dict:
+                 app_process_names: list, port: int = 443, mode: str = "plain", tunnel=None,
+                 split: tuple = ("off", ())) -> dict:
     """With [tunnel] (see protocols.py) traffic goes through it instead of the HTTPS proxy hosts."""
     if not hosts and tunnel is None:
         raise ValueError("At least one proxy host is required.")
@@ -106,6 +117,11 @@ def build_config(hosts: list, username: str, password: str, log_path: str,
             rules.pop()  # the UDP refusal: these protocols carry UDP too
         if tunnel.endpoint:  # a tunnel needs addresses, not names
             rules.insert(3, {"action": "resolve", "server": "dns-remote", "strategy": "ipv4_only"})
+    split_mode, apps = split
+    splitting = split_mode in ("exclude", "include") and bool(apps)
+    if splitting:  # after the DNS rules, before anything that would send it into the tunnel
+        rules.insert(3, _split_rule(split_mode, list(apps)))
+        outbounds.append({"type": "direct", "tag": BYPASS_TAG, "domain_resolver": "dns-local"})
 
     config = {
         "log": {"level": "info", "timestamp": True, "output": log_path},
@@ -133,6 +149,8 @@ def build_config(hosts: list, username: str, password: str, log_path: str,
         },
         "experimental": {"cache_file": {"enabled": True, "path": str(CACHE_DB), "store_fakeip": True}},
     }
+    if splitting:  # names for bypassing programs are asked the usual way, not through the tunnel
+        config["dns"]["servers"].append({"type": "local", "tag": "dns-local"})
     if tunnel is not None:
         if tunnel.endpoint:
             config["endpoints"] = [{**tunnel.config, "tag": PROXY_TAG}]

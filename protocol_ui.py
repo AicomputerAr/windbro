@@ -34,15 +34,16 @@ class ProtocolMixin:
 
     def make_target(self, label: str, dc, sess, creds) -> ConnectTarget:
         """How to reach [dc] with the protocol the test chose."""
-        protocol = self.settings["protocol"]
+        protocol, port = self.active_protocol()
+        split = self.split()
         if protocol not in protocols.AVAILABLE or protocol == "proxy":
-            return ConnectTarget(label, dc.tunnel_hostnames, creds)
+            return ConnectTarget(label, dc.tunnel_hostnames, creds, split=split)
         provider = self.provider(sess, creds)
         return ConnectTarget(label, dc.tunnel_hostnames, creds, protocol,
-                             lambda node: provider.tunnel(protocol, dc, node, self.settings["port"]))
+                             lambda node: provider.tunnel(protocol, dc, node, port), split)
 
     def protocol_label(self) -> str:
-        return protocols.LABELS.get(self.settings["protocol"], "Chosen at the first connection")
+        return protocols.LABELS.get(self.active_protocol()[0], "Chosen at the first connection")
 
     def test_servers(self) -> list:
         """The four servers with the lowest ping (or the first four if none replied)."""
@@ -140,6 +141,9 @@ class ProtocolMixin:
 
         self.settings.put("protocol", chosen)
         self.settings.put("port", winner.port)
+        other = benchmark.runner_up(results)
+        self.settings.put("fallback", other.protocol if other else "")
+        self.settings.put("fallback_port", other.port if other else 0)
         self.protocol_text.value = self.protocol_label()
         self.toast(f"Best protocol for this network: {protocols.LABELS[chosen]}")
         self.page.update()

@@ -21,6 +21,7 @@ from statistics import median
 from typing import Callable, Optional
 
 import ikev2
+import netfix
 from config_builder import build_test_config
 from platform_utils import NO_WINDOW, write_private
 from protocols import AVAILABLE, LABELS
@@ -80,6 +81,12 @@ def best(results: list) -> Result:
     if not usable:
         raise NothingWorks("No protocol got through on this network.")
     return max(usable, key=lambda r: (r.speed, -r.ping))
+
+
+def runner_up(results: list) -> Optional[Result]:
+    """The best protocol that can split traffic by app, which IKEv2 can't."""
+    others = [r for r in results if r.working and r.protocol != "ikev2"]
+    return best(others) if others else None
 
 
 def best_of(results: list) -> str:
@@ -252,17 +259,43 @@ def _round(engine: str, protocol: str, provider, servers: list, cancelled, tick,
     return result
 
 
-def _round_ike(protocol: str, provider, servers: list, cancelled, tick) -> Result:
-    """IKEv2 moves the whole computer onto the VPN, so one server at a time."""
+def ike_answers(provider, servers: list) -> dict:
+    """Asks every server at once whether IKEv2 gets there: {index: ms, None or what is wrong}."""
+    def one(dc):
+        try:
+            host = provider.group_for(dc).nodes[0].hostname
+            system = netfix.system_lookup(host)  # the system's own VPN client asks the system's DNS
+            if system and not netfix.usable(system):
+                return "this network's DNS gives a false address for the server"
+            ip = netfix.lookup(host)
+            return ikev2.probe(ip) if ip else None
+        except Exception as e:  # noqa: BLE001
+            return _why(e)
+
+    with ThreadPoolExecutor(max_workers=len(servers) or 1) as pool:
+        return dict(enumerate(pool.map(one, [dc for _name, dc in servers])))
+
+
+def _round_ike(protocol: str, provider, servers: list, cancelled, tick, answers: dict, again: bool) -> Result:
+    """IKEv2 moves the whole computer onto the VPN, so one server at a time, and only the servers
+    that answered. If none did, one is still dialled, in case only the question was lost."""
     result = Result(protocol, [Sample(name) for name, _dc in servers])
-    for i, (name, dc) in enumerate(servers):
+    heard = sorted((i for i, a in answers.items() if isinstance(a, int)), key=answers.get)
+    order = heard or ([] if again else [i for i, a in answers.items() if not isinstance(a, str)][:1])
+    for i, sample in enumerate(result.samples):
+        if i not in order:
+            sample.error = answers[i] if isinstance(answers[i], str) else "no IKEv2 answer, not dialled"
+    result.notes.append(f"IKEv2 answered on {len(heard)} of {len(servers)} servers")
+    failed = 0
+    for i in order:
         if cancelled():
             raise Cancelled
-        tick(f"{LABELS[protocol]} · {name}")
+        name, dc = servers[i]
         sample = result.samples[i]
-        if i >= 2 and not result.working:  # each attempt takes long: two silent servers are enough
-            sample.error = "skipped: IKEv2 failed on the first two servers"
+        if failed >= 2 and not result.working:
+            sample.error = "skipped: IKEv2 failed on two servers"
             continue
+        tick(f"{LABELS[protocol]} · {name}")
         try:
             ikev2.connect(provider.tunnel(protocol, dc))
             ping = first_reply(None, cancelled)
@@ -271,6 +304,7 @@ def _round_ike(protocol: str, provider, servers: list, cancelled, tick) -> Resul
             raise
         except Exception as e:  # noqa: BLE001
             sample.error = _why(e)
+            failed += 1
         finally:
             ikev2.disconnect()
     return result
@@ -302,12 +336,21 @@ def run(engine: str, provider, servers: list, progress: Callable[[float, str], N
     results: list = []
     for start in range(0, len(servers), SERVERS):
         group = servers[start:start + SERVERS]
+        answers, background = None, None
+        if "ikev2" in protocols:  # asked while the other protocols are being tested
+            try:
+                provider.group_for(group[0][1])  # fetch the server details once, here
+            except Exception:  # noqa: BLE001  (each protocol reports it itself)
+                pass
+            background = ThreadPoolExecutor(max_workers=1)
+            answers = background.submit(ike_answers, provider, group)
+            background.shutdown(wait=False)
         for n, protocol in enumerate(protocols):
             def tick(text, n=n, again=start > 0):
                 progress(n / len(protocols), ("Other locations · " if again else "") + text)
             tick(f"{LABELS[protocol]}: connecting")
             if protocol == "ikev2":
-                result = _round_ike(protocol, provider, group, cancelled, tick)
+                result = _round_ike(protocol, provider, group, cancelled, tick, answers.result(), start > 0)
             else:
                 result = _round(engine, protocol, provider, group, cancelled, tick)
                 if not result.working:

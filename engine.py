@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -34,6 +35,7 @@ class ConnectTarget:
     creds: ProxyCreds
     protocol: str = "proxy"
     make_tunnel: Optional[Callable] = None  # node number -> protocols.Tunnel; None = the HTTPS proxy hosts
+    split: tuple = ("off", ())  # (mode, program names) that skip or use the VPN
 
 
 def _log_tail(n: int = 15) -> str:
@@ -41,6 +43,20 @@ def _log_tail(n: int = 15) -> str:
         return "\n".join(LOG_PATH.read_text(errors="ignore").splitlines()[-n:])
     except OSError:
         return ""
+
+
+def _error_path():
+    return LOG_PATH.with_name("engine-error.log")
+
+
+def _why_it_stopped() -> str:
+    """The engine's last words first (the reason), then the end of its log."""
+    try:
+        said = _error_path().read_text(errors="ignore")
+    except OSError:
+        said = ""
+    said = re.sub(r"\x1b\[[0-9;]*m", "", said).strip()  # it colours its messages
+    return "\n".join(part for part in ("\n".join(said.splitlines()[-5:]), _log_tail()) if part)
 
 
 def app_process_names() -> list:
@@ -202,7 +218,7 @@ class Engine:
         assert t is not None
         LOG_PATH.unlink(missing_ok=True)
         cfg = build_config(self._hosts, t.creds.username, t.creds.password, str(LOG_PATH), app_process_names(), mode=self.mode,
-                           tunnel=self.tunnel)
+                           tunnel=self.tunnel, split=t.split)
         write_private(CONFIG_PATH, json.dumps(cfg, indent=2).encode())
         try:
             check = subprocess.run([str(ENGINE_EXE), "check", "-c", str(CONFIG_PATH)],
@@ -210,9 +226,11 @@ class Engine:
             if check.returncode != 0:
                 raise EngineError("Config check failed:\n" + (check.stdout + check.stderr).strip())
             if WINDOWS:
-                self.proc = subprocess.Popen([str(ENGINE_EXE), "run", "-c", str(CONFIG_PATH)],
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                             creationflags=NO_WINDOW)
+                # why it could not start is printed, not logged: keep that for the error message
+                with open(_error_path(), "wb") as errors:
+                    self.proc = subprocess.Popen([str(ENGINE_EXE), "run", "-c", str(CONFIG_PATH)],
+                                                 stdout=subprocess.DEVNULL, stderr=errors,
+                                                 creationflags=NO_WINDOW)
                 deadline = time.time() + 20
             else:
                 STOP_PATH.unlink(missing_ok=True)
@@ -220,7 +238,7 @@ class Engine:
                 deadline = time.time() + 120  # includes typing the password
             while time.time() < deadline:
                 if self.proc.poll() is not None:
-                    raise EngineError("Engine exited early:\n" + _log_tail() if WINDOWS or LOG_PATH.exists()
+                    raise EngineError("Engine exited early:\n" + _why_it_stopped() if WINDOWS or LOG_PATH.exists()
                                       else "Administrator permission was not given.")
                 try:
                     if "sing-box started" in LOG_PATH.read_text(errors="ignore"):

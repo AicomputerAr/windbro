@@ -7,6 +7,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'config_builder.dart';
+import 'ike_probe.dart';
+import 'netfix.dart';
 import 'protocols.dart';
 import 'windscribe_api.dart';
 
@@ -51,6 +53,12 @@ class Result {
     final values = [for (final s in samples) if (s.ping != null) s.ping!]..sort();
     return values.isEmpty ? 1 << 30 : values[values.length ~/ 2];
   }
+}
+
+/// The best protocol that can split traffic by app, which IKEv2 can't.
+Result? runnerUp(List<Result> results) {
+  final others = [for (final r in results) if (r.working > 0 && r.protocol != 'ikev2') r];
+  return others.isEmpty ? null : best(others);
 }
 
 String bestOf(List<Result> results) => best(results).protocol;
@@ -145,6 +153,29 @@ String _why(Object e) {
   return text.length > 160 ? text.substring(0, 160) : text;
 }
 
+/// Asks every server at once whether IKEv2 gets there: milliseconds, null or what is wrong.
+Future<List<Object?>> ikeAnswers(Provider provider, List<(String, DataCenter)> chosen) =>
+    Future.wait(chosen.map((server) async {
+      try {
+        final host = await provider.ikeHost(server.$2);
+        // Android's own VPN asks the system's DNS, which a filter may answer falsely
+        try {
+          final system = await InternetAddress.lookup(host, type: InternetAddressType.IPv4)
+              .timeout(const Duration(seconds: 4));
+          if (!usableIp(system.first.address)) {
+            return 'this network\'s DNS gives a false address for the server '
+                '(try Private DNS in Android settings)';
+          }
+        } catch (_) {
+          // the probe below decides
+        }
+        final ip = await lookup(host);
+        return ip == null ? null : await ikeProbe(ip);
+      } catch (e) {
+        return _why(e);
+      }
+    }));
+
 /// One protocol on all of [chosen], in one engine; [ports] overrides the usual port per server.
 Future<Result> _round({
   required String protocol,
@@ -156,6 +187,8 @@ Future<Result> _round({
   required bool Function() cancelled,
   Future<void> Function(IkeLogin login)? startIke,
   List<int>? ports,
+  List<Object?> answers = const [], // IKEv2: what each server said to ikeAnswers
+  bool again = false,
 }) async {
   final label = protocolLabels[protocol]!;
   final result = Result(protocol, [for (final (name, _) in chosen) Sample(name)]);
@@ -172,11 +205,28 @@ Future<Result> _round({
     if (tunnels.isEmpty) return result;
     if (protocol == 'ikev2') {
       // Android's own VPN carries the whole phone: one server at a time, asked directly
-      for (final MapEntry(key: i, value: tunnel) in tunnels.entries) {
+      // only the servers that answered; if none did, one anyway, in case only the question was lost
+      final heard = [
+        for (final i in tunnels.keys)
+          if (answers[i] is int) i
+      ]..sort((a, b) => (answers[a] as int).compareTo(answers[b] as int));
+      final order = heard.isNotEmpty
+          ? heard
+          : again
+              ? <int>[]
+              : tunnels.keys.where((i) => answers[i] is! String).take(1).toList();
+      for (final i in tunnels.keys) {
+        if (order.contains(i)) continue;
+        final said = answers[i];
+        result.samples[i].error = said is String ? said : 'no IKEv2 answer, not dialled';
+      }
+      result.notes.add('IKEv2 answered on ${heard.length} of ${chosen.length} servers');
+      var failed = 0;
+      for (final i in order) {
         if (cancelled()) throw Cancelled();
-        final sample = result.samples[i];
-        if (i >= 2 && result.working == 0) {
-          sample.error = 'skipped: IKEv2 failed on the first two servers';
+        final sample = result.samples[i], tunnel = tunnels[i]!;
+        if (failed >= 2 && result.working == 0) {
+          sample.error = 'skipped: IKEv2 failed on two servers';
           continue;
         }
         tick('$label · ${sample.server}');
@@ -190,6 +240,7 @@ Future<Result> _round({
           rethrow;
         } catch (e) {
           sample.error = _why(e);
+          failed++;
         } finally {
           await stop();
         }
@@ -252,10 +303,13 @@ Future<List<Result>> runTest({
   final results = <Result>[];
   for (var from = 0; from < servers.length; from += testServers) {
     final chosen = servers.skip(from).take(testServers).toList();
+    // asked while the other protocols are being tested
+    final answers = startIke == null ? null : ikeAnswers(provider, chosen);
     for (var n = 0; n < wanted.length; n++) {
       final protocol = wanted[n], label = protocolLabels[protocol]!;
       void tick(String text) =>
           progress(n / wanted.length, from == 0 ? text : 'Other locations · $text');
+      var said = const <Object?>[];
       Future<Result> round([List<int>? ports]) => _round(
           protocol: protocol,
           provider: provider,
@@ -265,9 +319,12 @@ Future<List<Result>> runTest({
           tick: tick,
           cancelled: cancelled,
           startIke: startIke,
+          answers: said,
+          again: from > 0,
           ports: ports);
 
       tick('$label: connecting');
+      if (protocol == 'ikev2') said = await answers!;
       var result = await round();
       // the usual port carried nothing: a different one per server, then the winner on all
       final ports = result.working == 0

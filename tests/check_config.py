@@ -41,6 +41,12 @@ for tunnel in tunnels:
     check(tunnel.config["type"], lambda log: build_config([], "", "", log, ["python"], tunnel=tunnel))
     check(tunnel.config["type"] + " test", lambda log: build_test_config([(tunnel, 20901), (tunnel, 20902)], log))
 
+# apps split off the VPN, with the HTTPS proxy and with a tunnel
+for split in ("exclude", "include"):
+    check("split " + split, lambda log: build_config(hosts, "u", "p", log, ["python"], split=(split, ("chrome.exe",))))
+    check(f"split {split} wireguard", lambda log: build_config([], "", "", log, ["python"], tunnel=tunnels[-1],
+                                                               split=(split, ("chrome.exe",))))
+
 # IKEv2 is Windows' own client: make sure Windows accepts the commands (nothing is dialled).
 # Reported, not fatal: a build machine without the VPN service must not stop a release.
 if os.name == "nt":

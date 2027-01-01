@@ -81,6 +81,12 @@ port, other ports are tried, and four more locations are tested if nothing works
 IKEv2 uses the client built into the system: Windows, and Android 11 or newer (Android asks once for
 permission to set up the VPN). It is not available on macOS or Linux.
 
+## Apps and the VPN
+
+**Settings → Apps and the VPN** chooses which apps use the tunnel: all of them, all except the ticked ones,
+or only the ticked ones. Reconnect after changing it. IKEv2 can't split by app, so while apps are split the
+next best protocol from the test is used.
+
 ## Updates
 
 The app checks the latest GitHub release at start and every six hours. Press **Update**: desktop apps

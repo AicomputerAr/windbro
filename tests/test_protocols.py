@@ -134,6 +134,37 @@ class Choosing(unittest.TestCase):
         with self.assertRaises(benchmark.NothingWorks):
             benchmark.best_of([self.result("udp", 0, 0)])
 
+    def ike_round(self, answers, again=False, fails=False):
+        servers = [(f"City {i}", DC) for i in range(4)]
+        dialled = []
+
+        def connect(tunnel):
+            dialled.append(tunnel)
+            if fails:
+                raise OSError("no answer")
+
+        with mock.patch.object(benchmark.ikev2, "connect", connect), \
+                mock.patch.object(benchmark.ikev2, "disconnect"), \
+                mock.patch.object(benchmark, "first_reply", lambda port, c: 50), \
+                mock.patch.object(benchmark, "page_speed", lambda port: 2048.0):
+            result = benchmark._round_ike("ikev2", provider(), servers, lambda: False, lambda _t: None,
+                                          answers, again)
+        return len(dialled), result
+
+    def test_ikev2_dials_only_the_servers_that_answered(self):
+        count, result = self.ike_round({0: None, 1: 90, 2: None, 3: 30})
+        self.assertEqual((count, result.working), (2, 2))
+        self.assertIn("not dialled", result.samples[0].error)
+
+    def test_ikev2_silence_costs_one_attempt_and_none_the_second_time(self):
+        silent = dict.fromkeys(range(4))
+        self.assertEqual(self.ike_round(silent, fails=True)[0], 1)
+        self.assertEqual(self.ike_round(silent, again=True, fails=True)[0], 0)
+
+    def test_ikev2_false_dns_is_named_and_not_dialled(self):
+        count, result = self.ike_round(dict.fromkeys(range(4), "false address"))
+        self.assertEqual((count, result.samples[0].error), (0, "false address"))
+
     @unittest.skipIf(os.name == "nt", "needs a script as the engine")
     def test_run_with_a_stand_in_engine(self):
         engine = Path(tempfile.mkdtemp()) / "engine"
@@ -144,6 +175,9 @@ class Choosing(unittest.TestCase):
         seen = []
         with mock.patch.object(benchmark, "first_reply", lambda port, c: 50), \
                 mock.patch.object(benchmark, "page_speed", lambda port: 2048.0), \
+                mock.patch.object(benchmark.netfix, "lookup", lambda _h: "93.184.216.34"), \
+                mock.patch.object(benchmark.netfix, "system_lookup", lambda _h: "93.184.216.34"), \
+                mock.patch.object(benchmark.ikev2, "probe", return_value=20), \
                 mock.patch.object(benchmark.ikev2, "connect") as dial, \
                 mock.patch.object(benchmark.ikev2, "disconnect") as hang_up:
             results = benchmark.run(str(engine), provider(), [("Frankfurt", DC)] * 5,
