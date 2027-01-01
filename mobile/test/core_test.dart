@@ -61,7 +61,8 @@ void main() {
     expect(tun(('off', ['x']))['exclude_package'], ['me']);
     expect(tun(('exclude', ['x', 'me']))['exclude_package'], ['me', 'x']);
     final only = tun(('include', ['x']));
-    expect((only['include_package'], only.containsKey('exclude_package')), (['x'], false));
+    expect(only['include_package'], ['x']);
+    expect(only.containsKey('exclude_package'), false);
     expect(tun(('include', []))['exclude_package'], ['me']);
   });
 
