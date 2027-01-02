@@ -63,6 +63,12 @@ class Store {
   String? lastCountry;
   int? lastServer;
   String netMode = 'auto', lastMode = 'plain';
+  String protocol = ''; // chosen by the automatic test; empty until it has run
+  int port = 0; // the port that got through in the test; 0 = the usual one
+  String fallback = ''; // the best protocol besides IKEv2, used while apps are split
+  int fallbackPort = 0;
+  String splitMode = 'off'; // 'exclude' or 'include' the apps below
+  List<String> splitApps = [];
 
   Future<void> load() async {
     try {
@@ -77,6 +83,12 @@ class Store {
       lastCountry = j['lastCountry'] as String?;
       netMode = j['netMode'] as String? ?? 'auto';
       lastMode = j['lastMode'] as String? ?? 'plain';
+      protocol = j['protocol'] as String? ?? '';
+      port = j['port'] as int? ?? 0;
+      fallback = j['fallback'] as String? ?? '';
+      fallbackPort = j['fallbackPort'] as int? ?? 0;
+      splitMode = j['splitMode'] as String? ?? 'off';
+      splitApps = [for (final p in (j['splitApps'] as List?) ?? const []) '$p'];
       dark = j['dark'] != false;
       lastServer = (j['lastServer'] as num?)?.toInt();
     } catch (_) {
@@ -94,8 +106,23 @@ class Store {
         'lastCountry': lastCountry,
         'netMode': netMode,
         'lastMode': lastMode,
+        'protocol': protocol,
+        'port': port,
+        'fallback': fallback,
+        'fallbackPort': fallbackPort,
+        'splitMode': splitMode,
+        'splitApps': splitApps,
         'lastServer': lastServer,
       }));
+
+  /// One WireGuard key per Windscribe account, kept: an account has only a few key slots.
+  Future<Map<String, String>> wgKeys(String user, Map<String, String> Function() make) async {
+    final raw = await _storage.read(key: 'wg_$user');
+    if (raw != null) return (jsonDecode(raw) as Map).cast<String, String>();
+    final keys = make();
+    await _storage.write(key: 'wg_$user', value: jsonEncode(keys));
+    return keys;
+  }
 
   /// What is needed to show and connect an account while the API can't be reached.
   Future<void> writeCache(String id, Map<String, Object?> data) =>

@@ -4,6 +4,7 @@ import '../controller.dart';
 import '../core/netfix.dart';
 import '../core/updater.dart';
 import 'log_page.dart';
+import 'split_page.dart';
 import 'theme.dart';
 
 class SettingsPage extends StatelessWidget {
@@ -93,6 +94,31 @@ class SettingsPage extends StatelessWidget {
           Panel(
             padding: 4,
             child: ListTile(
+              leading: const Icon(Icons.swap_horiz_rounded),
+              title: const Text('Protocol (automatic)'),
+              subtitle: Text(app.protocolLabel),
+              trailing: TextButton(
+                  onPressed: () => app.chooseProtocol(first: false), child: const Text('Test again')),
+            ),
+          ),
+          Panel(
+            padding: 4,
+            child: ListTile(
+              leading: const Icon(Icons.apps_rounded),
+              title: const Text('Apps and the VPN'),
+              subtitle: Text(switch (app.split) {
+                ('exclude', final apps) => '${apps.length} apps skip the VPN',
+                ('include', final apps) => 'Only ${apps.length} apps use the VPN',
+                _ => 'All apps use the VPN',
+              }),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => Navigator.push(
+                  context, MaterialPageRoute<void>(builder: (_) => SplitPage(app: app))),
+            ),
+          ),
+          Panel(
+            padding: 4,
+            child: ListTile(
               leading: const Icon(Icons.system_update_rounded),
               title: const Text('Version $appVersion'),
               subtitle: const Text('Check for a newer one'),
@@ -112,7 +138,7 @@ class SettingsPage extends StatelessWidget {
               onTap: () => _confirmSignOut(context),
             ),
           ),
-          Text('Only TCP goes through the connection: games and calls (UDP) are blocked.',
+          Text('With the HTTPS proxy protocol only TCP is carried: games and calls (UDP) are blocked.',
               textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
         ]),
       );

@@ -14,6 +14,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +33,7 @@ DYNAMIC_HOST_RECORD = "dynamic-api-host.windscribe.com"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MAX_TUNNEL_HOSTS = 4
+log = logging.getLogger("api")
 
 
 class ApiError(Exception):
@@ -215,11 +218,33 @@ class WindscribeApi:
         self._clock = clock
         self._cache_path = domain_cache
         self.working_domain: Optional[str] = None
+        self._path_found = False
+        self._path_lock = threading.Lock()
         try:
             if domain_cache and domain_cache.is_file():
                 self.working_domain = domain_cache.read_text().strip() or None
         except OSError:
             pass
+
+    def warm_up(self) -> None:
+        """Find a way to the API before it is needed, so sign-in doesn't wait on blocked ones."""
+        if not isinstance(self._opener, netfix.Opener):
+            return
+        with self._path_lock:
+            if self._path_found:
+                return
+            started = time.monotonic()
+            domains = [self.working_domain] if self.working_domain else []
+            domains += [d for d in STATIC_DOMAINS if d != self.working_domain]
+            found = netfix.first_path([f"api.{d}" for d in domains])
+            if not found:
+                log.info("No quick way to the API; trying one by one")
+                return
+            host, self._opener.route = found
+            self.working_domain = host.removeprefix("api.")
+            self._path_found = True
+            log.info("Way to the API: %s, %s, found in %.1f s", host, self._opener.route,
+                     time.monotonic() - started)
 
     # --- public API ---
     def request_auth_token(self, username: str, password: str) -> AuthToken:
@@ -268,8 +293,46 @@ class WindscribeApi:
             path += "?alc=" + ",".join(session.alc)
         return parse_server_list(self._call("GET", lambda _t: path, None, assets=True))
 
+    # --- what the VPN protocols need (the requests of the official apps) ---
+    def get_node_list(self, session: Session):
+        """The server list with each server's addresses and keys."""
+        if not session.loc_hash:
+            raise ApiError("No loc_hash in session; sign in again.")
+        path = f"serverlist/mob-v2/{1 if session.is_premium else 0}/{session.loc_hash}"
+        if session.alc:
+            path += "?alc=" + ",".join(session.alc)
+        return self._call("GET", lambda _t: path, None, assets=True)
+
+    def get_port_map(self, session_auth_hash: str):
+        return self._vpn("GET", "PortMap", {"version": "5"}, session_auth_hash)
+
+    def get_openvpn_profile(self, session_auth_hash: str) -> str:
+        return self._vpn("GET", "ServerConfigs", {"ovpn_version": "2.6"}, session_auth_hash, raw=True)
+
+    def get_openvpn_credentials(self, session_auth_hash: str) -> ProxyCreds:
+        return parse_creds(self._vpn("GET", "ServerCredentials", {"type": "openvpn"}, session_auth_hash))
+
+    def get_ikev2_credentials(self, session_auth_hash: str) -> ProxyCreds:
+        return parse_creds(self._vpn("GET", "ServerCredentials", {"type": "ikev2"}, session_auth_hash))
+
+    def wg_init(self, session_auth_hash: str, public_key: str, device_id: str) -> dict:
+        form = {"wg_pubkey": public_key, "device_id": device_id}
+        data = self._vpn("POST", "WgConfigs/init", form, session_auth_hash)
+        return data if isinstance(data, dict) else {}
+
+    def wg_connect(self, session_auth_hash: str, public_key: str, hostname: str, device_id: str):
+        form = {"wg_pubkey": public_key, "hostname": hostname, "device_id": device_id, "wg_ttl": "3600"}
+        return self._vpn("POST", "WgConfigs/connect", form, session_auth_hash)
+
+    def _vpn(self, method, path, params, token, raw=False):
+        query = params if method == "GET" else None
+        body = params if method == "POST" else None
+        return self._call(method, lambda t: signed_path(path, t, True, query), body, bearer=token,
+                          raw=raw, form=True)
+
     # --- transport ---
-    def _call(self, method, path_factory, body, bearer=None, assets=False):
+    def _call(self, method, path_factory, body, bearer=None, assets=False, raw=False, form=False):
+        self.warm_up()
         candidates = []
         if self.working_domain:
             candidates.append(self.working_domain)
@@ -277,37 +340,45 @@ class WindscribeApi:
         last: Optional[Exception] = None
         for domain in candidates:
             try:
-                return self._send_once(domain, method, path_factory, body, bearer, assets)
+                return self._send_once(domain, method, path_factory, body, bearer, assets, raw, form)
             except ApiError:
                 raise  # the API answered: don't retry elsewhere
             except (OSError, ValueError) as e:
                 last = e
+                self._path_found = False  # the network changed: look again next time
         try:
             dyn = self._resolve_dynamic_domain()
             if dyn and dyn not in candidates:
-                return self._send_once(dyn, method, path_factory, body, bearer, assets)
+                return self._send_once(dyn, method, path_factory, body, bearer, assets, raw, form)
         except ApiError:
             raise
         except (OSError, ValueError) as e:
             last = e
         raise NetworkError(f"Can't reach the Windscribe API (all domains failed): {last}")
 
-    def _send_once(self, domain, method, path_factory, body, bearer, assets):
+    def _send_once(self, domain, method, path_factory, body, bearer, assets, raw=False, form=False):
         host = ("assets." if assets else "api.") + domain
         url = f"https://{host}/{path_factory(int(self._clock()))}"
         headers = {"User-Agent": USER_AGENT}
         data = None
-        if body is not None:
+        if body is not None and form:
+            data = urllib.parse.urlencode(body).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif body is not None:
             data = json.dumps(body, separators=(",", ":")).encode()
             headers["Content-Type"] = "text/plain;charset=UTF-8"  # the extension sends no explicit type
         if bearer:
             headers["Authorization"] = f"Bearer {bearer}"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        started = time.monotonic()
         try:
             with self._opener.open(req, timeout=15) as resp:
                 status, text = resp.status, resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             status, text = e.code, e.read().decode("utf-8", "replace")
+        log.info("%s %s: answered in %.1f s", method, url.split("?")[0], time.monotonic() - started)
+        if raw and status < 400 and not text.lstrip().startswith("{"):
+            return text
         try:
             parsed = json.loads(text)
         except ValueError:

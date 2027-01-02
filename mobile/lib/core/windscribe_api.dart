@@ -1,6 +1,7 @@
 /// Windscribe API client: the Dart port of windscribe_api.py (GPL-3.0-or-later).
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -181,6 +182,60 @@ class WindscribeApi {
   HttpClient? _split; // used when the server name is filtered
   bool _preferSplit = false;
   String? _workingDomain;
+  HttpClient? _route; // the way that answered first when all were tried at once
+  Future<void>? _finding;
+
+  /// Finds a way to the API before it is needed, so sign-in doesn't wait on blocked ones.
+  Future<void> warmUp() {
+    if (!_direct || _route != null) return Future.value();
+    return _finding ??= _findRoute().whenComplete(() => _finding = null);
+  }
+
+  /// Every domain and every anti-filtering mode at once. Only a bare HEAD request is sent.
+  Future<void> _findRoute() async {
+    final domains = <String>[
+      if (_workingDomain != null) _workingDomain!,
+      ..._staticDomains.where((d) => d != _workingDomain),
+    ];
+    final found = Completer<(String, HttpClient)?>();
+    var left = domains.length * netModes.length;
+    Future<void> attempt(String domain, int port) async {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 6)
+        ..findProxy = (_) => 'PROXY 127.0.0.1:$port';
+      try {
+        final request = await client.headUrl(Uri.parse('https://api.$domain/'));
+        request.followRedirects = false;
+        final response = await request.close().timeout(const Duration(seconds: 6));
+        await response.drain<void>();
+        if (!found.isCompleted) {
+          found.complete((domain, client));
+          return;
+        }
+      } catch (_) {
+        // blocked this way
+      }
+      client.close(force: true);
+    }
+
+    try {
+      for (final mode in netModes) {
+        final port = await fragmentPort(mode);
+        for (final domain in domains) {
+          unawaited(attempt(domain, port).whenComplete(() {
+            if (--left == 0 && !found.isCompleted) found.complete(null);
+          }));
+        }
+      }
+      final first = await found.future.timeout(const Duration(seconds: 8), onTimeout: () => null);
+      if (first != null) {
+        _workingDomain = first.$1;
+        _route = first.$2;
+      }
+    } catch (_) {
+      // the requests still try one way after another
+    }
+  }
 
   Future<AuthToken> requestAuthToken(String username, String password) async =>
       parseAuthToken(await _call('POST', (t) => signedPath('AuthToken/login', t, authenticated: false),
@@ -236,8 +291,47 @@ class WindscribeApi {
     return _call('GET', (_) => path, assets: true);
   }
 
+  // --- what the VPN protocols need (the requests of the official apps) ---
+
+  /// The server list with each server's addresses and keys.
+  Future<Object?> getNodeList(Session s) async {
+    if (s.locHash == null) throw ApiError('No loc_hash in session; sign in again.');
+    var path = 'serverlist/mob-v2/${s.isPremium ? 1 : 0}/${s.locHash}';
+    if (s.alc.isNotEmpty) path += '?alc=${s.alc.join(',')}';
+    return _call('GET', (_) => path, assets: true);
+  }
+
+  Future<Object?> getPortMap(String hash) => _vpn('GET', 'PortMap', {'version': '5'}, hash);
+
+  Future<Object?> getOpenVpnProfile(String hash) =>
+      _vpn('GET', 'ServerConfigs', {'ovpn_version': '2.6'}, hash, raw: true);
+
+  Future<ProxyCreds> getOpenVpnCredentials(String hash) async =>
+      parseCreds(await _vpn('GET', 'ServerCredentials', {'type': 'openvpn'}, hash));
+
+  Future<ProxyCreds> getIkev2Credentials(String hash) async =>
+      parseCreds(await _vpn('GET', 'ServerCredentials', {'type': 'ikev2'}, hash));
+
+  Future<Object?> wgInit(String hash, String publicKey, String deviceId) =>
+      _vpn('POST', 'WgConfigs/init', {'wg_pubkey': publicKey, 'device_id': deviceId}, hash);
+
+  Future<Object?> wgConnect(String hash, String publicKey, String hostname, String deviceId) => _vpn(
+      'POST',
+      'WgConfigs/connect',
+      {'wg_pubkey': publicKey, 'hostname': hostname, 'device_id': deviceId, 'wg_ttl': '3600'},
+      hash);
+
+  Future<Object?> _vpn(String method, String path, Map<String, String> params, String hash,
+      {bool raw = false}) {
+    final get = method == 'GET';
+    final query = get ? '&${Uri(queryParameters: params).query}' : '';
+    return _call(method, (t) => '${signedPath(path, t, authenticated: true)}$query',
+        body: get ? null : params, bearer: hash, raw: raw, form: true);
+  }
+
   Future<Object?> _call(String method, String Function(int) path,
-      {Object? body, String? bearer, bool assets = false}) async {
+      {Object? body, String? bearer, bool assets = false, bool raw = false, bool form = false}) async {
+    await warmUp();
     final candidates = <String>[
       if (_workingDomain != null) _workingDomain!,
       ..._staticDomains.where((d) => d != _workingDomain),
@@ -245,7 +339,7 @@ class WindscribeApi {
     Object? last;
     for (final domain in candidates) {
       try {
-        return await _send(domain, method, path, body, bearer, assets);
+        return await _send(domain, method, path, body, bearer, assets, raw, form);
       } on ApiError {
         rethrow; // the API answered: don't retry elsewhere
       } catch (e) {
@@ -255,7 +349,7 @@ class WindscribeApi {
     try {
       final dyn = await _dynamicDomain();
       if (dyn != null && !candidates.contains(dyn)) {
-        return await _send(dyn, method, path, body, bearer, assets);
+        return await _send(dyn, method, path, body, bearer, assets, raw, form);
       }
     } on ApiError {
       rethrow;
@@ -274,10 +368,21 @@ class WindscribeApi {
 
   /// Direct first, then with the first TLS message split (or the other way round if that worked last).
   Future<Object?> _send(String domain, String method, String Function(int) path, Object? body,
-      String? bearer, bool assets) async {
+      String? bearer, bool assets, bool raw, bool form) async {
     Future<Object?> via(bool split) async => _sendWith(
-        split ? await _splitClient() : _client, domain, method, path, body, bearer, assets);
+        split ? await _splitClient() : _client, domain, method, path, body, bearer, assets, raw, form);
     if (!_direct) return via(false);
+    final route = _route;
+    if (route != null) {
+      try {
+        return await _sendWith(route, domain, method, path, body, bearer, assets, raw, form);
+      } on ApiError {
+        rethrow;
+      } catch (_) {
+        _route = null; // the network changed: fall back, and look again next time
+        route.close(force: true);
+      }
+    }
     final first = _preferSplit;
     try {
       return await via(first);
@@ -291,20 +396,26 @@ class WindscribeApi {
   }
 
   Future<Object?> _sendWith(HttpClient client, String domain, String method,
-      String Function(int) path, Object? body, String? bearer, bool assets) async {
+      String Function(int) path, Object? body, String? bearer, bool assets, bool raw, bool form) async {
     final host = '${assets ? 'assets' : 'api'}.$domain';
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final request = await client.openUrl(method, Uri.parse('https://$host/${path(now)}'));
     request.headers.set(HttpHeaders.userAgentHeader, _userAgent);
     if (bearer != null) request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearer');
     if (body != null) {
-      final bytes = utf8.encode(jsonEncode(body));
-      request.headers.set(HttpHeaders.contentTypeHeader, 'text/plain;charset=UTF-8');
+      final bytes = utf8.encode(
+          form ? Uri(queryParameters: body as Map<String, String>).query : jsonEncode(body));
+      request.headers.set(HttpHeaders.contentTypeHeader,
+          form ? 'application/x-www-form-urlencoded' : 'text/plain;charset=UTF-8');
       request.contentLength = bytes.length;
       request.add(bytes);
     }
     final response = await request.close().timeout(const Duration(seconds: 15));
     final text = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 15));
+    if (raw && response.statusCode < 400 && !text.trimLeft().startsWith('{')) {
+      _workingDomain = domain;
+      return text;
+    }
     Object? parsed;
     try {
       parsed = jsonDecode(text);

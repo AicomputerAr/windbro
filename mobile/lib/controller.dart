@@ -2,13 +2,16 @@
 library;
 
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
 import 'core/accounts.dart';
+import 'core/benchmark.dart';
 import 'core/config_builder.dart';
 import 'core/net.dart';
 import 'core/netfix.dart';
+import 'core/protocols.dart';
 import 'core/quota.dart';
 import 'core/updater.dart';
 import 'core/windscribe_api.dart';
@@ -25,6 +28,9 @@ class NeedsSignIn implements Exception {
   String toString() => message;
 }
 
+/// How far the protocol test is, for its dialog.
+typedef TestState = ({double done, String text, bool first});
+
 class AppController extends ChangeNotifier {
   final store = Store();
   final engine = Engine();
@@ -35,6 +41,9 @@ class AppController extends ChangeNotifier {
   final _messages = StreamController<String>.broadcast();
   Stream<String> get messages => _messages.stream;
   void Function(String text)? onLowData;
+  void Function()? onProtocolTest; // shows the test dialog
+  final testState = ValueNotifier<TestState?>(null); // null when no test is running
+  bool _cancelTest = false;
 
   bool loading = true;
   Session? session;
@@ -57,7 +66,9 @@ class AppController extends ChangeNotifier {
   DateTime? checkedAt;
   bool switching = false;
 
-  Timer? _poll, _health;
+  Timer? _poll, _health, _meter;
+  (int, int)? _ikeStart, _ikeLast;
+  int _meterTicks = 0;
   int _failedProbes = 0;
   bool offline = false; // showing saved data because the API was unreachable
   int _attempt = 0;
@@ -82,6 +93,15 @@ class AppController extends ChangeNotifier {
     engine.traffic.listen(_traffic);
     engine.logs.listen(_log, onError: (Object e) => _log('log stream: $e'));
     _health = Timer.periodic(const Duration(seconds: 45), (_) => _checkHealth());
+    _meter = Timer.periodic(const Duration(seconds: 1), (_) => _ikeTick());
+    try {
+      if (store.protocol == 'ikev2' && await engine.ikeUp()) {
+        engine.adoptIke(); // Android kept the VPN running while the app was closed
+        _set(Link.connected, 'Connected\nIKEv2');
+      }
+    } catch (e) {
+      _log('ikev2: $e');
+    }
     final account = store.byId(store.activeId);
     if (account != null && account.signedIn) {
       try {
@@ -177,6 +197,9 @@ class AppController extends ChangeNotifier {
   }
 
   // ---------- sign-in ----------
+  /// Called when a sign-in form appears, so the way to the API is known before it is needed.
+  Future<void> warmUp() => _api.warmUp();
+
   Future<AuthToken> requestToken(String user, String password) =>
       _call((a) => a.requestAuthToken(user, password));
 
@@ -384,6 +407,133 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---------- apps and the VPN ----------
+  Future<List<({String package, String name})>> installedApps() => engine.apps();
+  Future<Uint8List?> appIcon(String package) => engine.appIcon(package);
+
+  /// Nothing is split while the list is empty.
+  Split get split => store.splitMode != 'off' && store.splitApps.isNotEmpty
+      ? (store.splitMode, store.splitApps)
+      : const ('off', <String>[]);
+
+  /// Without the apps that were removed since: Android refuses a list with none left.
+  Future<Split> _installedSplit() async {
+    final (mode, chosen) = split;
+    if (mode == 'off') return split;
+    final installed = {for (final a in await engine.apps()) a.package};
+    final left = [for (final p in chosen) if (installed.contains(p)) p];
+    if (left.isNotEmpty) return (mode, left);
+    _say('The chosen apps are no longer installed, so every app uses the VPN.');
+    return const ('off', <String>[]);
+  }
+
+  Future<void> setSplit(String mode, List<String> apps) async {
+    store
+      ..splitMode = mode
+      ..splitApps = apps;
+    await store.save();
+    notifyListeners();
+    if (link == Link.connected || link == Link.connecting) {
+      _say('Disconnect and connect again to apply the change.');
+    }
+  }
+
+  /// The protocol and port to connect with. Android's IKEv2 can't split by app, so then the best
+  /// other protocol of the test is used.
+  (String, int) get activeProtocol => store.protocol == 'ikev2' && split.$1 != 'off'
+      ? (store.fallback.isEmpty ? 'proxy' : store.fallback, store.fallbackPort)
+      : (store.protocol, store.port);
+
+  // ---------- protocol ----------
+  String get protocolLabel => protocolLabels[activeProtocol.$1] ?? 'Chosen at the first connection';
+
+  Provider _provider(Session s, ProxyCreds c) => Provider(
+      (fn) => _call(fn), s, c, (user) => store.wgKeys(user, newWgKeys),
+      netMode: store.netMode, lastMode: store.lastMode);
+
+  /// The four servers with the lowest ping (or the first four if none replied).
+  List<(String, DataCenter)> _testServers() {
+    final all = [
+      for (final e in usable.entries)
+        for (final d in e.value) ('${e.key}, ${d.displayName}', d)
+    ]..sort((a, b) => (pings[a.$2.id] ?? 1 << 30).compareTo(pings[b.$2.id] ?? 1 << 30));
+    final first = all.take(testServers).toList();
+    // a second group from other countries, used only if the first gets nothing through
+    final seen = {for (final (name, _) in first) name.split(',').first};
+    final spare = [
+      for (final s in all.skip(testServers))
+        if (seen.add(s.$1.split(',').first)) s
+    ];
+    return [...first, ...spare.take(testServers)];
+  }
+
+  void cancelTest() {
+    _cancelTest = true;
+    final state = testState.value;
+    if (state != null) testState.value = (done: state.done, text: 'Cancelling…', first: state.first);
+  }
+
+  /// Tries every protocol and remembers the best. False if cancelled or nothing worked.
+  Future<bool> chooseProtocol({required bool first}) async {
+    final s = session, creds = _creds;
+    if (testState.value != null || s == null || creds == null || switching) return false;
+    if (link == Link.connecting || link == Link.connected) {
+      _say('Disconnect first, then run the test.');
+      return false;
+    }
+    _cancelTest = false;
+    final mine = _attempt;
+    bool cancelled() => _cancelTest || mine != _attempt;
+    void progress(double done, String text) {
+      if (!_cancelTest) testState.value = (done: done, text: text, first: first);
+    }
+
+    progress(0, 'Measuring ping…');
+    onProtocolTest?.call();
+    _busy++; // the engine comes and goes: none of that is a connection
+    try {
+      while (scanning && !cancelled()) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      }
+      if (cancelled()) return false;
+      await engine.stop();
+      final ike = await engine.ikeSupported();
+      if (!ike) _log('IKEv2 is skipped: it needs Android 11 or newer.');
+      final results = await runTest(
+          // the test only dials servers that answered, so it need not wait as long
+          startIke: ike ? (login) => engine.startIke(login, seconds: 15) : null,
+          provider: _provider(s, creds),
+          servers: _testServers(),
+          start: engine.startTest,
+          stop: engine.stop,
+          progress: progress,
+          cancelled: cancelled);
+      report(results).forEach(_log); // readable on the Connection log screen
+      final winner = best(results);
+      store.protocol = winner.protocol;
+      store.port = winner.port;
+      final other = runnerUp(results);
+      store.fallback = other?.protocol ?? '';
+      store.fallbackPort = other?.port ?? 0;
+      await store.save();
+      _say('Best protocol for this network: ${protocolLabels[store.protocol]}');
+      return true;
+    } on Cancelled {
+      return false;
+    } on NothingWorks catch (e) {
+      _say('$e The connection log has the details.');
+      return false;
+    } catch (e) {
+      _log('protocol test: $e');
+      _say('The protocol test failed: $e');
+      return false;
+    } finally {
+      _busy--;
+      testState.value = null;
+      notifyListeners();
+    }
+  }
+
   // ---------- connection ----------
   bool get wantsSwitch =>
       link == Link.connected && selected != null && selected!.dc.id != linked?.dc.id;
@@ -396,7 +546,10 @@ class AppController extends ChangeNotifier {
       return;
     }
     final server = selected, creds = _creds;
-    if (server == null || creds == null) return;
+    if (server == null || creds == null || testState.value != null) return;
+    if (store.protocol.isEmpty && link != Link.connected) {
+      if (!await chooseProtocol(first: true)) return;
+    }
     await _connectWithFailover(server, creds);
   }
 
@@ -442,14 +595,15 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<bool> _connect(Server server, ProxyCreds creds) async {
+  /// [as] is the account's session, when it is not (yet) the one on screen.
+  Future<bool> _connect(Server server, ProxyCreds creds, [Session? as]) async {
     final mine = ++_attempt;
     final label = '${server.country}, ${server.dc.displayName}';
     _set(Link.connecting, label);
     _log('— connecting: $label —');
     _busy++;
     try {
-      final ip = await _startThrough(server, creds, mine);
+      final ip = await _startThrough(server, creds, mine, as ?? session!);
       if (ip == null || mine != _attempt) return false;
       linked = server;
       since = DateTime.now();
@@ -457,7 +611,7 @@ class AppController extends ChangeNotifier {
       store.lastCountry = server.country;
       store.lastServer = server.dc.id;
       await store.save();
-      _set(Link.connected, '$label\nPublic IP: $ip');
+      _set(Link.connected, '$label\n${protocolLabels[activeProtocol.$1] ?? protocolLabels['proxy']}  ·  $ip');
       _schedule(now: true);
       return true;
     } catch (e) {
@@ -473,14 +627,19 @@ class AppController extends ChangeNotifier {
 
   /// Starts the tunnel, trying each way of getting past a filter until traffic flows.
   /// Returns the public IP, or null if cancelled.
-  Future<String?> _startThrough(Server server, ProxyCreds creds, int mine) async {
+  Future<String?> _startThrough(Server server, ProxyCreds creds, int mine, Session s) async {
+    final protocol = activeProtocol.$1;
+    final apps = await _installedSplit();
+    if (protocol.isNotEmpty && protocol != 'proxy') {
+      return _startProtocol(server, creds, mine, s, apps);
+    }
     final modes = store.netMode == 'auto'
         ? [store.lastMode, ...netModes.where((m) => m != store.lastMode)]
         : [store.netMode];
     Object? last;
     for (final mode in modes) {
       _log('anti-filtering: ${netModeLabels[mode]}');
-      await engine.start(server.dc.tunnelHostnames, creds, mode);
+      await engine.start(server.dc.tunnelHostnames, creds, mode, apps);
       if (mine != _attempt) return null;
       try {
         final ip = await publicIp().timeout(const Duration(seconds: 12));
@@ -494,6 +653,49 @@ class AppController extends ChangeNotifier {
       }
     }
     throw Exception('No traffic got through this server on this network. $last');
+  }
+
+  /// The protocol the test chose; a second server of the city if the first stays silent.
+  Future<String?> _startProtocol(
+      Server server, ProxyCreds creds, int mine, Session s, Split apps) async {
+    final (protocol, port) = activeProtocol;
+    final provider = _provider(s, creds);
+    Object? last;
+    for (var node = 0; node < 2; node++) {
+      try {
+        final tunnel = await provider.tunnel(protocol, server.dc, node, port);
+        if (mine != _attempt) {
+          tunnel.close();
+          return null;
+        }
+        _log('protocol: ${protocolLabels[protocol]}');
+        final login = tunnel.ike;
+        if (login == null) {
+          await engine.startTunnel(tunnel, apps);
+        } else {
+          _ikeStart = _ikeLast = null;
+          await engine.startIke(login);
+        }
+        // OpenVPN takes a few round trips before it carries anything
+        final watch = Stopwatch()..start();
+        while (mine == _attempt) {
+          try {
+            return await publicIp().timeout(const Duration(seconds: 8));
+          } catch (_) {
+            if (watch.elapsed > const Duration(seconds: 25)) rethrow;
+            await Future<void>.delayed(const Duration(seconds: 1));
+          }
+        }
+        return null;
+      } catch (e) {
+        if (mine != _attempt) return null;
+        last = e;
+        _log('nothing got through: $e');
+        await engine.stop();
+      }
+    }
+    throw Exception('No traffic got through. Try another location, or run the protocol test '
+        'again in Settings. $last');
   }
 
   Future<void> setNetMode(String mode) async {
@@ -510,8 +712,27 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The engine reports nothing about Android's IKEv2, so it is read here once a second.
+  Future<void> _ikeTick() async {
+    if (!engine.ikeActive || _busy > 0 || link != Link.connected) return;
+    if (++_meterTicks % 5 == 0 && !await engine.ikeUp() && engine.ikeActive && _busy == 0) {
+      await engine.stop();
+      _set(Link.idle, 'The VPN was stopped.');
+      return;
+    }
+    final now = await engine.ikeBytes();
+    if (now == null || link != Link.connected) return;
+    final first = _ikeStart ??= now, last = _ikeLast ?? now;
+    _ikeLast = now;
+    _traffic((
+      now.$1 > last.$1 ? now.$1 - last.$1 : 0,
+      now.$2 > last.$2 ? now.$2 - last.$2 : 0,
+      now.$1 > first.$1 ? now.$1 - first.$1 : 0,
+    ));
+  }
+
   void _engineChanged(bool up) {
-    if (_busy > 0) return;
+    if (_busy > 0 || engine.ikeActive) return;
     if (up && link != Link.connected) {
       linked ??= selected; // the VPN kept running while the app was closed
       _set(Link.connected, 'Connected');
@@ -622,7 +843,7 @@ class AppController extends ChangeNotifier {
           _say('${account.user} has no server in ${target?.country}. Pick another country first.');
           return;
         }
-        if (!await _connect(server, creds)) {
+        if (!await _connect(server, creds, s)) {
           if (link != Link.error) return; // cancelled
           final problem = info;
           if (oldServer != null && oldCreds != null) await _connect(oldServer, oldCreds);
@@ -647,6 +868,7 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _poll?.cancel();
     _health?.cancel();
+    _meter?.cancel();
     _updates?.cancel();
     _messages.close();
     super.dispose();

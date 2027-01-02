@@ -25,6 +25,8 @@
 |:---:|:---:|:---:|:---:|
 | <img src="docs/screenshots/home.png" width="200"> | <img src="docs/screenshots/servers.png" width="200"> | <img src="docs/screenshots/accounts.png" width="200"> | <img src="docs/screenshots/settings.png" width="200"> |
 
+<sub>Desktop app with demo data.</sub>
+
 </div>
 
 ## Features
@@ -68,6 +70,23 @@ in the first TLS message. WindBro counters both:
 This cannot get around a carrier that blocks the server's IP address or allows only an approved list of
 destinations. On desktop, **Settings → Network test** shows where the connection stops.
 
+## Automatic protocol selection
+
+On the first connection the app tests HTTPS proxy, WireGuard, OpenVPN UDP, OpenVPN TCP, Stealth,
+WStunnel and IKEv2 on the four locations with the lowest ping, loading YouTube through each, and keeps the fastest
+on average. The choice is saved until you press **Settings → Test again** (worth doing after moving to a
+different network). The test takes about 1–3 minutes and roughly 40 MB. When a protocol fails on its usual
+port, other ports are tried, and four more locations are tested if nothing works on the first four.
+
+IKEv2 uses the client built into the system: Windows, and Android 11 or newer (Android asks once for
+permission to set up the VPN). It is not available on macOS or Linux.
+
+## Apps and the VPN
+
+**Settings → Apps and the VPN** chooses which apps use the tunnel: all of them, all except the ticked ones,
+or only the ticked ones. Reconnect after changing it. IKEv2 can't split by app, so while apps are split the
+next best protocol from the test is used.
+
 ## Updates
 
 The app checks the latest GitHub release at start and every six hours. Press **Update**: desktop apps
@@ -75,7 +94,8 @@ replace themselves and restart; Android shows its standard install confirmation.
 
 ## Limitations
 
-- **TCP only.** UDP is blocked while connected, so most games and voice calls will not work.
+- With the HTTPS proxy protocol only TCP is carried, so most games and voice calls will not work.
+- On Android, Stealth and WStunnel need the app to stay in the recent apps list.
 - On macOS and Linux each connection asks for your administrator password.
 - The builds are not signed with a Microsoft or Apple certificate.
 - The tray icon and Windscribe app tools are Windows only.
@@ -85,7 +105,7 @@ replace themselves and restart; Android shows its standard install confirmation.
 
 ```bash
 git clone https://github.com/AicomputerAr/windbro.git
-cd REPOSITORY
+cd windbro
 pip install -r requirements.txt
 python fetch_engine.py     # downloads sing-box and verifies it
 python main.py
@@ -96,7 +116,9 @@ python -m unittest discover -s tests
 ```
 
 Releases for all platforms are built by [`release.yml`](.github/workflows/release.yml) when a `v*` tag is
-pushed. The Android app lives in [`mobile/`](mobile).
+pushed. The Android app lives in [`mobile/`](mobile). Its engine is built from the sing-box source with OpenVPN
+([`mobile/tool/build_core.sh`](mobile/tool/build_core.sh)), because the plugin's ready-made one leaves it out;
+the first build takes noticeably longer, later ones use the cache.
 
 ## Project layout
 
@@ -112,12 +134,12 @@ pushed. The Android app lives in [`mobile/`](mobile).
 
 ## Inspiration
 
-The idea behind this project was inspired by **[WindBro](https://github.com/rasool-mrr/windbro)**.
+The idea behind this project was inspired by **[PROJECT NAME](https://github.com/rasool-mrr/windbro)**.
 
 ## Credits
 
 - [acylicide/access](https://github.com/acylicide/access): design and ported logic (GPL-3.0-or-later)
-- [ARM](https://github.com/rasool-mrr/ARM): account list and Windscribe app tools (MIT, (c) 2026 Rasool; see third_party/arm/LICENSE)
+- ARM (Account Record Manager) by Rasool: account list and app tools (MIT)
 - [sing-box](https://github.com/SagerNet/sing-box) and [Flet](https://github.com/flet-dev/flet)
 
 Full list in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 import socket
 import ssl
 import struct
@@ -18,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Optional
 
 log = logging.getLogger("netfix")
@@ -61,6 +63,8 @@ _doh_blocked = float("-inf")  # when no resolver answered, so they aren't waited
 
 def lookup(host: str) -> Optional[str]:
     """Encrypted DNS first; the system resolver only if none answers."""
+    if re.fullmatch(r"[0-9.]+", host):  # already an address
+        return host
     known = _cache.get(host)
     if known and time.monotonic() - known[1] < 600:
         return known[0]
@@ -160,7 +164,7 @@ def _serve(client: socket.socket, mode: str, resolve) -> None:
         client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         hello = _read(client, 5)
         hello += _read(client, struct.unpack(">H", hello[3:5])[0])
-        for i, piece in enumerate(split_hello(hello, host, mode)):
+        for i, piece in enumerate(split_hello(hello, sni_of.get(host, host), mode)):
             if i:
                 time.sleep(0.05)
             upstream.sendall(piece)
@@ -177,6 +181,7 @@ def _serve(client: socket.socket, mode: str, resolve) -> None:
 
 
 _ports: dict = {}
+sni_of: dict = {}  # address -> server name, for connections made to an address
 _lock = threading.Lock()
 
 
@@ -252,6 +257,22 @@ def mode_order(hostnames: list, setting: str = "auto", last: str = "plain") -> l
         tried = {m: [pool.submit(handshake, h, m) for h in hosts] for m in base}
         passed = [m for m in base if any(f.result() is not None for f in tried[m])]
     return passed + [m for m in base if m not in passed]
+
+
+def first_path(hosts: list, wait: float = 8.0) -> Optional[tuple]:
+    """(host, mode) of the first TLS handshake that gets through. All are asked at the same time, so
+    a blocked name or mode costs nothing. Only connects: no request is sent."""
+    pool = ThreadPoolExecutor(max_workers=len(hosts) * len(MODES) or 1)
+    asked = {pool.submit(handshake, host, mode): (host, mode) for mode in MODES for host in hosts}
+    try:
+        for done in as_completed(asked, timeout=wait):
+            if done.result() is not None:
+                return asked[done]
+    except FutureTimeout:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return None
 
 
 def diagnose(hostnames: list) -> str:

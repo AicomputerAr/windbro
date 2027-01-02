@@ -20,6 +20,12 @@ class _LoginPageState extends State<LoginPage> {
   String _error = '';
 
   @override
+  void initState() {
+    super.initState();
+    widget.app.warmUp();
+  }
+
+  @override
   void dispose() {
     _user.dispose();
     _password.dispose();

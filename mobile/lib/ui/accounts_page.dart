@@ -49,6 +49,7 @@ class AccountsPage extends StatelessWidget {
   }
 
   Future<void> _add(BuildContext context) async {
+    app.warmUp();
     final v = await _form(context, 'Add account', [
       ('Username', '', false),
       ('Password', '', true),
@@ -69,6 +70,7 @@ class AccountsPage extends StatelessWidget {
   }
 
   Future<void> _signIn(BuildContext context, Account a) async {
+    app.warmUp();
     final v = await _form(context, 'Sign in', [
       ('Username', a.user, false),
       ('Password', a.password, true),
